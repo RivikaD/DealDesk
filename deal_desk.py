@@ -51,11 +51,7 @@ LEAD_SOURCES = [
     "Walk-in", "Corporate / Employee Relationship", "CA / Professional Referral",
     "Website", "Direct Enquiry", "Other",
 ]
-<<<<<<< HEAD
 OWNERS = ["Rivika Dsilva", "Achint Jain", "Drishti", "Samruddhi", "Achal"]
-=======
-OWNERS = ["Rivika Shah", "Anjali Rao", "Karan Deshpande", "Neha Bhatt", "Founder Desk"]
->>>>>>> 6dad76a0510bfc35b34dfc325387430207213a66
 
 DOCUMENT_TEMPLATES = {
     "Individual":          ["PAN Card","Aadhaar Card","Address Proof","Bank Statement","Photograph","Risk Profile Form"],
