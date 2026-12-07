@@ -1,6 +1,7 @@
 import streamlit as st
 import datetime
 import uuid
+import re
 import pandas as pd
 
 st.set_page_config(
@@ -29,29 +30,23 @@ SIDEBAR   = "#0A0A0E"       # sidebar bg
 # ─────────────────────────────────────────────────────────────────────────────
 
 STAGES = [
-    {"id": "new_lead",            "label": "New Lead"},
-    {"id": "contacted",           "label": "Contacted"},
-    {"id": "discovery",           "label": "Discovery"},
-    {"id": "financial_assessment","label": "Financial Assessment"},
-    {"id": "plan_in_progress",    "label": "Plan In Progress"},
-    {"id": "plan_presented",      "label": "Plan Presented"},
-    {"id": "decision_pending",    "label": "Decision Pending"},
-    {"id": "onboarding",          "label": "Onboarding"},
-    {"id": "active",              "label": "Active Relationship"},
-    {"id": "lost",                "label": "Lost / Not Proceeding"},
+    {"id": "discussion_ongoing", "label": "Discussion Ongoing"},
+    {"id": "closed",             "label": "Closed"},
+    {"id": "not_interested",     "label": "Not Interested"},
 ]
 STAGE_LABEL = {s["id"]: s["label"] for s in STAGES}
 
-RELATIONSHIP_TYPES = [
-    "Individual", "Family", "HUF", "Business", "Private Limited",
-    "NRI", "Corporate", "Professional Referral", "Other",
+RELATIONSHIP_TYPES = ["Individual", "Business", "NRI"]
+LEAD_SOURCES = ["Existing client", "Self leads", "Calling"]
+OWNERS = ["Rivika Dsilva", "Achint Jain", "Drishti", "Samraddhi", "Achal", "Tarun Ghore", "Unassigned"]
+PRODUCTS = [
+    "MF SIP", "MF LUMPSUM", "INSURANCE - TERM", "INSURANCE - TRADITIONAL",
+    "INSURANCE - ULIP", "HEALTH INSURANCE", "SIF", "AIF", "PMS", "Others",
 ]
-LEAD_SOURCES = [
-    "Existing Client Referral", "Friend / Family", "LinkedIn", "Event",
-    "Walk-in", "Corporate / Employee Relationship", "CA / Professional Referral",
-    "Website", "Direct Enquiry", "Other",
+NEXT_ACTIONS = [
+    "Initial Call", "Schedule Meeting", "Follow-up", "Share Proposal",
+    "Awaiting Response", "Decision Pending",
 ]
-OWNERS = ["Rivika Dsilva", "Achint Jain", "Drishti", "Samruddhi", "Achal"]
 
 DOCUMENT_TEMPLATES = {
     "Individual":          ["PAN Card","Aadhaar Card","Address Proof","Bank Statement","Photograph","Risk Profile Form"],
@@ -281,7 +276,7 @@ def build_docs(rel_type, pending_count=0):
             for i, n in enumerate(tpl)]
 
 def compute_health(rel):
-    if rel["stage"] == "lost": return "At Risk"
+    if rel["stage"] == "not_interested": return "At Risk"
     d = days_between(rel["lastActivity"])
     if d <= 14: return "Healthy"
     if d <= 30: return "Attention"
@@ -294,17 +289,15 @@ def compute_priority(rel):
     if v >= 10_000_000: score += 30; reasons.append("high estimated value")
     elif v >= 2_500_000: score += 18; reasons.append("meaningful estimated value")
     elif v > 0: score += 8
-    if rel["stage"] in ["decision_pending","plan_presented"]: score += 22; reasons.append("awaiting a decision")
-    if rel["stage"] == "onboarding":
-        p = sum(1 for d in rel.get("documents",[]) if d["status"] in ["Pending","Required"])
-        if p: score += 22; reasons.append("{} doc{} pending".format(p,"s" if p>1 else ""))
+    if rel["stage"] == "discussion_ongoing": score += 12; reasons.append("discussion in progress")
+    if rel["stage"] == "closed": score = max(0, score - 10)
     if lad >= 11: score += 25; reasons.append("{} days since last activity".format(lad))
     elif lad >= 5: score += 12; reasons.append("{} days since last activity".format(lad))
     ov = [t for t in rel.get("tasks",[]) if t["status"]!="Done" and t["dueDate"]<iso()]
     if ov: score += 20; n=len(ov); reasons.append("{} overdue follow-up{}".format(n,"s" if n>1 else ""))
     if rel.get("reviewStatus")=="Overdue": score += 18; reasons.append("review overdue")
     if rel.get("isReferralSource"): score += 4
-    if compute_health(rel)=="At Risk" and rel["stage"] not in ["active","lost"]: score += 6
+    if compute_health(rel)=="At Risk" and rel["stage"] not in ["closed","not_interested"]: score += 6
     return {"score": score, "reasons": reasons[:3]}
 
 def priority_tier(score):
@@ -372,98 +365,8 @@ def list_item(title, sub=""):
 
 # ── Data ──────────────────────────────────────────────────────────────────────
 def make_sample_data():
-    raw = [
-        {"id":"r1","name":"Rajesh Mehta","type":"Individual","owner":"Rivika Shah","leadSource":"Existing Client Referral",
-         "stage":"plan_presented","stageAgo":8,"lastActivityAgo":8,"opportunityValue":7500000,
-         "phone":"+91 98200 11234","email":"rajesh.mehta@example.com","location":"Mumbai",
-         "proposalStatus":"Awaiting Decision","nextAction":"Follow up on plan decision"},
-        {"id":"r2","name":"ABC Private Limited","type":"Private Limited","owner":"Anjali Rao","leadSource":"CA / Professional Referral",
-         "stage":"financial_assessment","stageAgo":12,"lastActivityAgo":12,"opportunityValue":15000000,
-         "phone":"+91 98330 22345","email":"finance@abcpl.example.com","location":"Pune",
-         "pendingDocs":3,"nextAction":"Schedule follow-up discovery call"},
-        {"id":"r3","name":"Mehta HUF","type":"HUF","owner":"Rivika Shah","leadSource":"Existing Client Referral",
-         "stage":"onboarding","stageAgo":6,"lastActivityAgo":6,"opportunityValue":4000000,
-         "pendingDocs":3,"linkedTo":[{"id":"r1","relation":"HUF of"}],"nextAction":"Complete pending documentation"},
-        {"id":"r4","name":"Priya Malhotra","type":"Family","owner":"Neha Bhatt","leadSource":"Friend / Family",
-         "stage":"new_lead","stageAgo":2,"lastActivityAgo":2,"opportunityValue":3000000,
-         "linkedTo":[{"id":"r5","relation":"Spouse of"}],"nextAction":"Initial call"},
-        {"id":"r5","name":"Rajeev Malhotra","type":"Individual","owner":"Neha Bhatt","leadSource":"Website",
-         "stage":"active","stageAgo":410,"lastActivityAgo":45,"opportunityValue":None,
-         "reviewStatus":"Overdue","linkedTo":[{"id":"r4","relation":"Spouse"},{"id":"r6","relation":"HUF"},{"id":"r7","relation":"Business"}],
-         "nextAction":"Schedule overdue annual review"},
-        {"id":"r6","name":"Malhotra HUF","type":"HUF","owner":"Neha Bhatt","leadSource":"Existing Client Referral",
-         "stage":"active","stageAgo":300,"lastActivityAgo":100,"opportunityValue":None,
-         "reviewStatus":"Overdue","linkedTo":[{"id":"r5","relation":"HUF of"}],"nextAction":"Schedule review"},
-        {"id":"r7","name":"Malhotra Textiles Pvt Ltd","type":"Private Limited","owner":"Neha Bhatt","leadSource":"Existing Client Referral",
-         "stage":"new_lead","stageAgo":1,"lastActivityAgo":1,"opportunityValue":20000000,
-         "isExpansionOpportunity":True,"linkedTo":[{"id":"r5","relation":"Owned by"}],"nextAction":"Introduce business advisory offering"},
-        {"id":"r8","name":"Suresh Verma","type":"Individual","owner":"Karan Deshpande","leadSource":"Existing Client Referral",
-         "stage":"contacted","stageAgo":3,"lastActivityAgo":3,"opportunityValue":5000000,
-         "referredBy":"Iyer Family","nextAction":"Initial discovery call"},
-        {"id":"r9","name":"Iyer Family","type":"Family","owner":"Karan Deshpande","leadSource":"Existing Client Referral",
-         "stage":"active","stageAgo":200,"lastActivityAgo":10,"opportunityValue":None,
-         "isReferralSource":True,"nextAction":"Thank for the Verma referral"},
-        {"id":"r10","name":"Sharma Family HUF","type":"HUF","owner":"Rivika Shah","leadSource":"Website",
-         "stage":"active","stageAgo":260,"lastActivityAgo":40,"opportunityValue":None,
-         "reviewStatus":"Overdue","nextAction":"Schedule overdue annual review"},
-        {"id":"r11","name":"Kapoor Pvt Ltd","type":"Private Limited","owner":"Anjali Rao","leadSource":"CA / Professional Referral",
-         "stage":"onboarding","stageAgo":9,"lastActivityAgo":9,"opportunityValue":9500000,
-         "pendingDocs":3,"nextAction":"Nudge company secretary for Board Resolution"},
-        {"id":"r12","name":"Neeta Bose","type":"NRI","owner":"Karan Deshpande","leadSource":"Website",
-         "stage":"plan_in_progress","stageAgo":4,"lastActivityAgo":4,"opportunityValue":12000000,
-         "nextAction":"Complete financial plan draft"},
-        {"id":"r13","name":"Arvind Nair","type":"NRI","owner":"Founder Desk","leadSource":"Event",
-         "stage":"decision_pending","stageAgo":15,"lastActivityAgo":15,"opportunityValue":30000000,
-         "proposalStatus":"Awaiting Decision","nextAction":"Priority follow-up \u2014 largest open proposal"},
-        {"id":"r14","name":"Deepak Joshi","type":"Individual","owner":"Anjali Rao","leadSource":"Event",
-         "stage":"lost","stageAgo":220,"lastActivityAgo":220,"opportunityValue":4500000,
-         "isDormant":True,"nextAction":"Reconsider \u2014 reactivation candidate"},
-        {"id":"r15","name":"Meera Iyer & Associates (CA)","type":"Professional Referral","owner":"Founder Desk","leadSource":"CA / Professional Referral",
-         "stage":"active","stageAgo":500,"lastActivityAgo":20,"opportunityValue":None,
-         "isReferralSource":True,"nextAction":"Quarterly relationship check-in"},
-        {"id":"r16","name":"Sanjay Gupta","type":"Business","owner":"Neha Bhatt","leadSource":"LinkedIn",
-         "stage":"financial_assessment","stageAgo":13,"lastActivityAgo":13,"opportunityValue":9000000,
-         "nextAction":"Resume discovery \u2014 has gone quiet"},
-        {"id":"r17","name":"Kavita Reddy","type":"Individual","owner":"Karan Deshpande","leadSource":"Website",
-         "stage":"new_lead","stageAgo":0,"lastActivityAgo":0,"opportunityValue":2000000,
-         "nextAction":"Initial call"},
-        {"id":"r18","name":"Rohan Kapoor","type":"Individual","owner":"Rivika Shah","leadSource":"Direct Enquiry",
-         "stage":"contacted","stageAgo":6,"lastActivityAgo":6,"opportunityValue":3500000,
-         "nextAction":"Book discovery meeting"},
-        {"id":"r19","name":"Ashok Textiles","type":"Business","owner":"Anjali Rao","leadSource":"CA / Professional Referral",
-         "stage":"new_lead","stageAgo":5,"lastActivityAgo":5,"opportunityValue":11000000,
-         "isExpansionOpportunity":True,"linkedTo":[{"id":"r20","relation":"Owned by"}],"nextAction":"Initial call"},
-        {"id":"r20","name":"Vikram Deshmukh","type":"Individual","owner":"Anjali Rao","leadSource":"Existing Client Referral",
-         "stage":"active","stageAgo":180,"lastActivityAgo":5,"opportunityValue":None,
-         "isReferralSource":True,"linkedTo":[{"id":"r19","relation":"Owns"}],"nextAction":"Discuss Ashok Textiles opportunity"},
-        {"id":"r21","name":"Sunita Rao HUF","type":"HUF","owner":"Karan Deshpande","leadSource":"Existing Client Referral",
-         "stage":"onboarding","stageAgo":14,"lastActivityAgo":14,"opportunityValue":5500000,
-         "pendingDocs":3,"nextAction":"Escalate \u2014 documentation stalled two weeks"},
-    ]
-    out = []
-    for r in raw:
-        docs = build_docs(r["type"], r.get("pendingDocs",0))
-        tasks = []
-        if r.get("nextAction"):
-            tasks.append({"id":r["id"]+"-t1","text":r["nextAction"],"owner":r["owner"],
-                          "dueDate":iso(-1 if r["lastActivityAgo"]>=8 else 2),
-                          "priority":"High" if r["lastActivityAgo"]>=8 else "Medium","status":"Open"})
-        out.append({
-            "id":r["id"],"name":r["name"],"type":r["type"],"owner":r["owner"],"leadSource":r["leadSource"],
-            "stage":r["stage"],"stageEnteredDate":iso(-r["stageAgo"]),"lastActivity":iso(-r["lastActivityAgo"]),
-            "createdDate":iso(-r["stageAgo"]-2),"opportunityValue":r.get("opportunityValue"),
-            "opportunityType":"Relationship Expansion" if r.get("isExpansionOpportunity") else "Referral" if r.get("referredBy") else "New Business",
-            "phone":r.get("phone",""),"email":r.get("email",""),"location":r.get("location",""),
-            "proposalStatus":r.get("proposalStatus"),"reviewStatus":r.get("reviewStatus","Up to date" if r["stage"]=="active" else None),
-            "isReferralSource":bool(r.get("isReferralSource")),"isExpansionOpportunity":bool(r.get("isExpansionOpportunity")),
-            "isDormant":bool(r.get("isDormant")),"referredBy":r.get("referredBy"),"linkedTo":r.get("linkedTo",[]),
-            "financial":{},"planning":{"planStatus":"In Progress" if r["stage"] in ["plan_in_progress","plan_presented","decision_pending","onboarding","active"] else "Not Started"},
-            "documents":docs,"timeline":[
-                {"date":iso(-r["stageAgo"]-2),"type":"Created","text":"Relationship created via {}".format(r["leadSource"])},
-                {"date":iso(-r["lastActivityAgo"]),"type":"Interaction","text":"Last logged interaction \u2014 {}".format(STAGE_LABEL[r["stage"]])},
-            ],"tasks":tasks,"notes":"",
-        })
-    return out
+    """Start with a clean CRM; no demo relationships are preloaded."""
+    return []
 
 # ── State ─────────────────────────────────────────────────────────────────────
 def init_state():
@@ -491,7 +394,7 @@ def render_today():
     st.markdown('<p class="dd-section-sub">Here\'s where AJ Financial\'s business stands today.</p>', unsafe_allow_html=True)
 
     rels = st.session_state.relationships
-    active = [r for r in rels if r["stage"]!="lost"]
+    active = [r for r in rels if r["stage"]!="not_interested"]
     enriched = sorted([{"r":r,"p":compute_priority(r)} for r in active], key=lambda x:x["p"]["score"], reverse=True)
     attention = [e for e in enriched if e["p"]["score"]>=30]
     total_val = sum(r.get("opportunityValue") or 0 for r in rels)
@@ -499,7 +402,7 @@ def render_today():
     proposals   = [r for r in rels if r.get("proposalStatus")=="Awaiting Decision"]
     stale_count = len([r for r in active if days_between(r["stageEnteredDate"])>10])
     reviews_due = [r for r in rels if r.get("reviewStatus")=="Overdue"]
-    doc_blockers= [r for r in rels if r["stage"]=="onboarding" and any(d["status"]=="Pending" for d in r["documents"])]
+    doc_blockers= [r for r in rels if r["stage"]=="closed" and any(d["status"]=="Pending" for d in r["documents"])]
 
     cols = st.columns(6, gap="small")
     kpis = [
@@ -551,7 +454,7 @@ def render_today():
     with col3:
         st.markdown('<h4 style="font-family:Fraunces,serif;color:{};margin-bottom:12px;">&#128196; Documentation blockers</h4>'.format(TEXT), unsafe_allow_html=True)
         if not doc_blockers:
-            st.markdown(empty_state("No onboarding blocked.", "Documentation is on track."), unsafe_allow_html=True)
+            st.markdown(empty_state("No pending documentation.", "Documentation is up to date."), unsafe_allow_html=True)
         else:
             for r in doc_blockers:
                 p = sum(1 for d in r["documents"] if d["status"]=="Pending")
@@ -563,13 +466,13 @@ def render_growth():
     st.markdown('<p class="dd-section-sub">How AJ Financial is growing \u2014 and where it\'s getting stuck.</p>', unsafe_allow_html=True)
 
     rels   = st.session_state.relationships
-    active = [r for r in rels if r["stage"]!="lost"]
+    active = [r for r in rels if r["stage"]!="not_interested"]
     total_val = sum(r.get("opportunityValue") or 0 for r in active)
     high_pri  = [r for r in active if compute_priority(r)["score"]>=55]
     stale     = [r for r in active if days_between(r["stageEnteredDate"])>10]
     now       = datetime.date.today()
     new_month = [r for r in rels if datetime.datetime.strptime(r["createdDate"],"%Y-%m-%d").date().month==now.month]
-    won       = [r for r in rels if r["stage"]=="active"]
+    won       = [r for r in rels if r["stage"]=="closed"]
 
     cols = st.columns(6, gap="small")
     for col, (lbl, val) in zip(cols, [
@@ -584,9 +487,9 @@ def render_growth():
     st.markdown("<hr>", unsafe_allow_html=True)
     sources = list({r["leadSource"] for r in rels})
     stats = sorted([{"Source":s,"Leads":len([r for r in rels if r["leadSource"]==s]),
-                     "Qualified":len([r for r in rels if r["leadSource"]==s and r["stage"]!="new_lead"]),
-                     "Converted":len([r for r in rels if r["leadSource"]==s and r["stage"]=="active"]),
-                     "Rate (%)":round(len([r for r in rels if r["leadSource"]==s and r["stage"]=="active"])/
+                     "Qualified":len([r for r in rels if r["leadSource"]==s and r["stage"]=="closed"]),
+                     "Converted":len([r for r in rels if r["leadSource"]==s and r["stage"]=="closed"]),
+                     "Rate (%)":round(len([r for r in rels if r["leadSource"]==s and r["stage"]=="closed"])/
                                       max(len([r for r in rels if r["leadSource"]==s]),1)*100)}
                     for s in sources], key=lambda x:x["Leads"], reverse=True)
 
@@ -605,9 +508,9 @@ def render_growth():
 
     st.markdown("<hr>", unsafe_allow_html=True)
     col1, col2, col3 = st.columns(3, gap="medium")
-    stalled   = sorted([r for r in active if days_between(r["stageEnteredDate"])>10 and r["stage"]!="onboarding"],
+    stalled   = sorted([r for r in active if days_between(r["stageEnteredDate"])>10 and r["stage"]=="discussion_ongoing"],
                        key=lambda r: days_between(r["stageEnteredDate"]), reverse=True)
-    dormant   = [r for r in rels if r.get("isDormant") or r["stage"]=="lost"]
+    dormant   = [r for r in rels if r.get("isDormant") or r["stage"]=="not_interested"]
     expansion = [r for r in rels if r.get("isExpansionOpportunity")]
 
     with col1:
@@ -705,11 +608,13 @@ def render_relationships():
             st.rerun()
 
     data = [{"Name":r["name"],"Type":r["type"],"Stage":STAGE_LABEL[r["stage"]],"Owner":r["owner"],
+              "Products discussed":", ".join(r.get("productsDiscussed", [])) or "—",
+              "Next follow-up":r.get("nextFollowUpDate", "—"),
               "Value":format_value(r.get("opportunityValue")) or "\u2014",
               "Age (days)":days_between(r["stageEnteredDate"]),"Health":compute_health(r),"_id":r["id"]}
              for r in st.session_state.relationships]
     df = pd.DataFrame(data)
-    event = st.dataframe(df.drop(columns=["_id"]), use_container_width=True, hide_index=True,
+    event = st.dataframe(df.drop(columns=["_id"], errors="ignore"), use_container_width=True, hide_index=True,
                          selection_mode="single-row", on_select="rerun", key="rel_table")
     if event and event.selection and event.selection.rows:
         st.session_state.selected_profile = df.iloc[event.selection.rows[0]]["_id"]
@@ -767,7 +672,7 @@ def render_tasks():
 
 def render_documents():
     st.markdown("<h2 style='font-family:Fraunces,serif;'>Documents</h2>", unsafe_allow_html=True)
-    st.markdown('<p class="dd-section-sub">Entity-specific checklists and what\'s blocking onboarding.</p>', unsafe_allow_html=True)
+    st.markdown('<p class="dd-section-sub">Entity-specific document checklists for tracked relationships.</p>', unsafe_allow_html=True)
 
     for r in [r for r in st.session_state.relationships if r["documents"]]:
         received = sum(1 for d in r["documents"] if d["status"]=="Received")
@@ -798,17 +703,14 @@ def render_reports():
     st.markdown('<p class="dd-section-sub">A founder\'s view of the whole business, in one screen.</p>', unsafe_allow_html=True)
 
     rels   = st.session_state.relationships
-    active = [r for r in rels if r["stage"]!="lost"]
+    active = [r for r in rels if r["stage"]!="not_interested"]
     by_src = {}
     for r in rels: by_src[r["leadSource"]] = by_src.get(r["leadSource"],0)+1
     fresh  = sum(1 for r in active if stage_age_status(days_between(r["stageEnteredDate"]))["tone"]=="fresh")
     aging  = sum(1 for r in active if stage_age_status(days_between(r["stageEnteredDate"]))["tone"]=="aging")
     stale  = sum(1 for r in active if stage_age_status(days_between(r["stageEnteredDate"]))["tone"]=="stale")
-    by_own = [{"owner":o,"count":len([r for r in rels if r["owner"]==o]),
-               "overdue":sum(1 for r in rels if r["owner"]==o for t in r["tasks"] if t["status"]!="Done" and t["dueDate"]<iso())}
-              for o in OWNERS]
 
-    col1, col2, col3 = st.columns(3, gap="medium")
+    col1, col2 = st.columns(2, gap="medium")
     with col1:
         st.markdown('<h4 style="font-family:Fraunces,serif;">Lead sources</h4>', unsafe_allow_html=True)
         for s, c in sorted(by_src.items(), key=lambda x:x[1], reverse=True):
@@ -821,24 +723,15 @@ def render_reports():
             st.markdown('<div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid {BORDER};">'
                         '<span style="color:{s};">{lbl}</span>{b}</div>'.format(
                             BORDER=BORDER, s=SUBTEXT, lbl=lbl, b=badge(str(val),clr,bg)), unsafe_allow_html=True)
-    with col3:
-        st.markdown('<h4 style="font-family:Fraunces,serif;">Team workload</h4>', unsafe_allow_html=True)
-        for o in by_own:
-            clr = RED if o["overdue"]>0 else TEXT
-            txt = "{} rels".format(o["count"]) + (" &middot; {} overdue".format(o["overdue"]) if o["overdue"] else "")
-            st.markdown('<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid {BORDER};">'
-                        '<span style="color:{s};">{own}</span><span style="color:{c};">{txt}</span></div>'.format(
-                            BORDER=BORDER, s=SUBTEXT, own=o["owner"], c=clr, txt=txt), unsafe_allow_html=True)
-
     st.markdown("<hr>", unsafe_allow_html=True)
-    blocked    = [r for r in rels if r["stage"]=="onboarding" and any(d["status"]=="Pending" for d in r["documents"])]
+    blocked    = [r for r in rels if r["stage"]=="closed" and any(d["status"]=="Pending" for d in r["documents"])]
     reviews    = [r for r in rels if r.get("reviewStatus")=="Overdue"]
     high       = [r for r in active if compute_priority(r)["score"]>=55]
     expan      = [r for r in rels if r.get("isExpansionOpportunity") or r.get("isReferralSource")]
     col1,col2,col3 = st.columns(3,gap="medium")
     with col1:
         st.markdown('<h4 style="font-family:Fraunces,serif;">Operations</h4>', unsafe_allow_html=True)
-        st.markdown('<p style="color:{s};font-size:0.88rem;">{n} onboarding{pl} blocked on documentation.</p>'.format(
+        st.markdown('<p style="color:{s};font-size:0.88rem;">{n} closed relationship{pl} with pending documentation.</p>'.format(
             s=SUBTEXT,n=len(blocked),pl="s" if len(blocked)!=1 else ""), unsafe_allow_html=True)
     with col2:
         st.markdown('<h4 style="font-family:Fraunces,serif;">Relationships</h4>', unsafe_allow_html=True)
@@ -852,42 +745,70 @@ def render_reports():
 
 def render_add_form():
     st.markdown("<h2 style='font-family:Fraunces,serif;'>Add Relationship</h2>", unsafe_allow_html=True)
+    st.markdown('<p class="dd-section-sub">Complete all required fields before adding the relationship.</p>', unsafe_allow_html=True)
     if st.button("\u2190 Cancel"):
         st.session_state.show_add = False
         st.rerun()
 
     with st.form("add_rel_form"):
-        name = st.text_input("Name *")
+        name = st.text_input("Name *", placeholder="Full name / entity name")
         c1, c2 = st.columns(2)
         type_val = c1.selectbox("Relationship type *", RELATIONSHIP_TYPES)
         source   = c2.selectbox("Lead source *", LEAD_SOURCES)
-        owner    = c1.selectbox("Owner *", OWNERS)
-        stage    = c2.selectbox("Stage *", [s["label"] for s in STAGES])
+        stage    = c1.selectbox("Stage *", [s["label"] for s in STAGES])
         c3, c4   = st.columns(2)
-        phone    = c3.text_input("Phone")
-        email    = c4.text_input("Email")
-        val      = st.number_input("Estimated opportunity value (\u20b9)", min_value=0, step=100000)
-        nxt      = st.text_input("Next action")
-        fdate    = st.date_input("Follow-up date", value=datetime.date.today()+datetime.timedelta(days=3))
-        notes    = st.text_area("Notes")
+        phone    = c3.text_input("Phone *", placeholder="Contact number, including country code if applicable")
+        email    = c4.text_input("Email *", placeholder="Email address")
+        address  = st.text_area("Complete address *", placeholder="Flat / building, street, area, city, state, PIN code")
+        val      = st.number_input("Estimated opportunity value (₹) *", min_value=0, step=100000, value=0)
+        products_selected = st.multiselect("Product discussed *", PRODUCTS, placeholder="Select one or more products")
+        other_product = ""
+        if "Others" in products_selected:
+            other_product = st.text_input("Please specify the other product *", placeholder="Enter product / service")
+        fdate    = st.date_input("Next follow-up date *", value=datetime.date.today()+datetime.timedelta(days=3), min_value=datetime.date.today())
+        notes    = st.text_area("Notes *", placeholder="Add the key discussion points and relevant context")
         submitted = st.form_submit_button("Add relationship", type="primary")
 
     if submitted:
-        if not name.strip():
-            st.error("Name is required.")
+        missing = []
+        if not name.strip(): missing.append("Name")
+        if not phone.strip():
+            missing.append("Phone")
+        elif not 7 <= len(re.sub(r"\D", "", phone)) <= 15:
+            missing.append("Valid phone number (7–15 digits)")
+        if not email.strip(): missing.append("Email")
+        elif "@" not in email.strip() or "." not in email.strip().split("@")[-1]:
+            missing.append("Valid email address")
+        if not address.strip(): missing.append("Complete address")
+        if not products_selected: missing.append("Product discussed")
+        if "Others" in products_selected and not other_product.strip():
+            missing.append("Please specify the other product")
+        if not notes.strip(): missing.append("Notes")
+        if val <= 0: missing.append("Estimated opportunity value")
+        if fdate < datetime.date.today(): missing.append("Next follow-up date")
+        if missing:
+            st.error("Please complete all mandatory fields: {}.".format(", ".join(missing)))
         else:
             new_id   = "r{}-{}".format(len(st.session_state.relationships)+1, uuid.uuid4().hex[:6])
             stage_id = next(s["id"] for s in STAGES if s["label"]==stage)
+            # Login integration will populate this session value from the authenticated user's profile.
+            # Until authentication is implemented, new development records are clearly marked Unassigned.
+            owner = st.session_state.get("logged_in_user_name") or "Unassigned"
+            products = [p for p in products_selected if p != "Others"]
+            if "Others" in products_selected:
+                products.append("Others: {}".format(other_product.strip()))
             rel = {"id":new_id,"name":name.strip(),"type":type_val,"owner":owner,"leadSource":source,
                    "stage":stage_id,"stageEnteredDate":iso(),"lastActivity":iso(),"createdDate":iso(),
-                   "opportunityValue":int(val) if val else None,"opportunityType":"New Business","probability":None,
-                   "phone":phone,"email":email,"location":"","proposalStatus":None,"reviewStatus":None,
+                   "opportunityValue":int(val),"opportunityType":"New Business","probability":None,
+                   "phone":phone.strip(),"email":email.strip(),"location":"","address":address.strip(),
+                   "productsDiscussed":products,"nextFollowUpDate":fdate.isoformat(),
+                   "proposalStatus":None,"reviewStatus":None,
                    "isReferralSource":False,"isExpansionOpportunity":False,"isDormant":False,
                    "referredBy":None,"linkedTo":[],"financial":{},"planning":{"planStatus":"Not Started"},
                    "documents":build_docs(type_val,0),
                    "timeline":[{"date":iso(),"type":"Created","text":"Relationship created via {}".format(source)}],
-                   "tasks":[{"id":new_id+"-t1","text":nxt,"owner":owner,"dueDate":fdate.isoformat(),"priority":"Medium","status":"Open"}] if nxt.strip() else [],
-                   "notes":notes}
+                   "tasks":[],
+                   "notes":notes.strip()}
             st.session_state.relationships.insert(0, rel)
             st.session_state.show_add   = False
             st.session_state.active_view = "Relationships"
@@ -944,6 +865,14 @@ def render_profile():
                     ps='<div style="font-size:0.8rem;color:{};margin-top:8px;">Proposal: {}</div>'.format(SUBTEXT,rel["proposalStatus"]) if rel.get("proposalStatus") else "",
                     rb='<div style="font-size:0.8rem;color:{};margin-top:4px;">Referred by: {}</div>'.format(SUBTEXT,rel["referredBy"]) if rel.get("referredBy") else ""),
                 unsafe_allow_html=True)
+            if rel.get("productsDiscussed"):
+                st.markdown('<div style="font-size:0.8rem;color:{};margin-top:10px;"><strong>Products discussed:</strong> {}</div>'.format(SUBTEXT, ", ".join(rel["productsDiscussed"])), unsafe_allow_html=True)
+            if rel.get("nextAction"):
+                st.markdown('<div style="font-size:0.8rem;color:{};margin-top:4px;"><strong>Next action:</strong> {}</div>'.format(SUBTEXT, rel["nextAction"]), unsafe_allow_html=True)
+            if rel.get("nextFollowUpDate"):
+                st.markdown('<div style="font-size:0.8rem;color:{};margin-top:4px;"><strong>Next follow-up:</strong> {}</div>'.format(SUBTEXT, rel["nextFollowUpDate"]), unsafe_allow_html=True)
+            if rel.get("notes"):
+                st.markdown('<div style="font-size:0.8rem;color:{};margin-top:8px;"><strong>Notes:</strong> {}</div>'.format(SUBTEXT, rel["notes"]), unsafe_allow_html=True)
 
         # Tasks
         st.markdown('<h4 style="font-family:Fraunces,serif;margin-top:20px;">Tasks</h4>', unsafe_allow_html=True)
@@ -989,7 +918,7 @@ def render_profile():
     with c2:
         # Contact info
         st.markdown('<h4 style="font-family:Fraunces,serif;">Contact</h4>', unsafe_allow_html=True)
-        for icon, val in [("\U0001f4de", rel.get("phone")), ("\u2709\ufe0f", rel.get("email")), ("\U0001f4cd", rel.get("location"))]:
+        for icon, val in [("\U0001f4de", rel.get("phone")), ("\u2709\ufe0f", rel.get("email")), ("\U0001f4cd", rel.get("address") or rel.get("location"))]:
             if val:
                 st.markdown('<div style="font-size:0.88rem;color:{t};margin-bottom:8px;">{i} {v}</div>'.format(t=TEXT, i=icon, v=val), unsafe_allow_html=True)
 
