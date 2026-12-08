@@ -1,9 +1,10 @@
-import streamlit as st 
+import streamlit as st
 import datetime
 import uuid
 import pandas as pd
 import json
 import copy
+import io
 from supabase import create_client
 
 st.set_page_config(
@@ -675,6 +676,222 @@ def save_relationships_to_supabase(client, relationships):
         client.table("relationships").upsert(rows[offset:offset + 100], on_conflict="id").execute()
 
 
+
+def get_server_admin_client():
+    """Create a server-side Supabase admin client. Never expose this key to the browser."""
+    secret = st.secrets.get("supabase", {}).get("service_role_key", "")
+    if not secret:
+        return None
+    return create_client(st.secrets["supabase"]["url"], secret)
+
+
+def _excel_value(value):
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False, default=str)
+    if value is None:
+        return ""
+    return value
+
+
+def build_crm_excel(records):
+    """Build a readable multi-sheet workbook from the latest Supabase records."""
+    relationships, opportunities, tasks, timeline, documents, links = [], [], [], [], [], []
+    for r in records:
+        rid = r.get("id", "")
+        common = {
+            "Relationship ID": rid,
+            "Name": r.get("name", ""),
+            "Relationship Type": r.get("type", ""),
+            "Phone": r.get("phone", ""),
+            "Email": r.get("email", ""),
+            "Address / Location": r.get("location", ""),
+            "Owner": r.get("owner", ""),
+            "Stage": STAGE_LABEL.get(r.get("stage"), r.get("stage", "")),
+            "Lead Source": r.get("leadSource", ""),
+            "Created Date": r.get("createdDate", ""),
+            "Last Activity": r.get("lastActivity", ""),
+            "Notes": r.get("notes", ""),
+        }
+        relationships.append(common | {
+            "Next Follow-up": r.get("nextFollowUpDate", r.get("followUpDate", "")),
+            "Referred By": r.get("referredBy", ""),
+            "Dormant": r.get("isDormant", False),
+            "Referral Source": r.get("isReferralSource", False),
+            "Linked Relationships": "; ".join(
+                str(x.get("id", "")) + (" (" + str(x.get("relation", "")) + ")" if x.get("relation") else "")
+                for x in (r.get("linkedTo") or []) if isinstance(x, dict)
+            ),
+        })
+        opportunities.append({
+            "Relationship ID": rid, "Name": r.get("name", ""), "Owner": r.get("owner", ""),
+            "Opportunity Type": r.get("opportunityType", ""),
+            "Opportunity Value (INR)": r.get("opportunityValue", ""),
+            "Probability (%)": r.get("probability", ""),
+            "Stage": STAGE_LABEL.get(r.get("stage"), r.get("stage", "")),
+            "Proposal Status": r.get("proposalStatus", ""),
+            "Review Status": r.get("reviewStatus", ""),
+            "Products Discussed": "; ".join(map(str, r.get("productsDiscussed", r.get("products", [])) or []))
+                if isinstance(r.get("productsDiscussed", r.get("products", [])), list)
+                else _excel_value(r.get("productsDiscussed", r.get("products", ""))),
+            "Financial Details": _excel_value(r.get("financial", {})),
+            "Planning Details": _excel_value(r.get("planning", {})),
+        })
+        for t in r.get("tasks", []) or []:
+            tasks.append({"Relationship ID": rid, "Relationship Name": r.get("name", ""),
+                          "Task ID": t.get("id", ""), "Task": t.get("text", ""),
+                          "Owner": t.get("owner", r.get("owner", "")), "Due Date": t.get("dueDate", ""),
+                          "Priority": t.get("priority", ""), "Status": t.get("status", "")})
+        for item in r.get("timeline", []) or []:
+            timeline.append({"Relationship ID": rid, "Relationship Name": r.get("name", ""),
+                             "Date": item.get("date", ""), "Activity Type": item.get("type", ""),
+                             "Activity": item.get("text", "")})
+        for d in r.get("documents", []) or []:
+            documents.append({"Relationship ID": rid, "Relationship Name": r.get("name", ""),
+                              "Document": d.get("name", ""), "Status": d.get("status", "")})
+        for link in r.get("linkedTo", []) or []:
+            links.append({"Relationship ID": rid, "Relationship Name": r.get("name", ""),
+                          "Linked Relationship ID": link.get("id", ""),
+                          "Relationship": link.get("relation", "")})
+
+    sheets = {
+        "Relationships": relationships,
+        "Opportunities": opportunities,
+        "Tasks & Follow-ups": tasks,
+        "Activity Timeline": timeline,
+        "Documents": documents,
+        "Relationship Links": links,
+    }
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        for sheet_name, rows in sheets.items():
+            frame = pd.DataFrame(rows)
+            if frame.empty:
+                frame = pd.DataFrame(columns={
+                    "Relationships": ["Relationship ID", "Name", "Relationship Type", "Phone", "Email", "Owner", "Stage"],
+                    "Opportunities": ["Relationship ID", "Name", "Opportunity Value (INR)", "Stage"],
+                    "Tasks & Follow-ups": ["Relationship ID", "Relationship Name", "Task", "Due Date", "Status"],
+                    "Activity Timeline": ["Relationship ID", "Relationship Name", "Date", "Activity Type", "Activity"],
+                    "Documents": ["Relationship ID", "Relationship Name", "Document", "Status"],
+                    "Relationship Links": ["Relationship ID", "Relationship Name", "Linked Relationship ID", "Relationship"],
+                }[sheet_name])
+            frame.to_excel(writer, sheet_name=sheet_name, index=False)
+            ws = writer.sheets[sheet_name]
+            ws.freeze_panes = "A2"
+            ws.auto_filter.ref = ws.dimensions
+            from openpyxl.styles import Font, PatternFill, Alignment
+            for cell in ws[1]:
+                cell.font = Font(bold=True, color="FFFFFF")
+                cell.fill = PatternFill("solid", fgColor="252A36")
+                cell.alignment = Alignment(vertical="center", wrap_text=True)
+            ws.row_dimensions[1].height = 28
+            for col in ws.columns:
+                letter = col[0].column_letter
+                max_len = max((len(str(c.value)) if c.value is not None else 0) for c in col[:200])
+                ws.column_dimensions[letter].width = min(max(max_len + 2, 13), 42)
+    output.seek(0)
+    return output.getvalue()
+
+
+def render_admin():
+    """Admin-only exports and account invitations."""
+    if st.session_state.get("dd_role") != "admin":
+        st.error("You do not have permission to access Admin tools.")
+        return
+
+    st.markdown("<h2 style='font-family:Fraunces,serif;'>Admin</h2>", unsafe_allow_html=True)
+    st.markdown('<p class="dd-section-sub">Manage access and export the complete CRM database.</p>', unsafe_allow_html=True)
+
+    st.markdown("<h4 style='font-family:Fraunces,serif;'>CRM data export</h4>", unsafe_allow_html=True)
+    st.write("Download the latest records saved in Supabase as a structured Excel workbook.")
+    if st.button("Prepare latest CRM export", type="primary", key="prepare_crm_export"):
+        try:
+            client = st.session_state.get("supabase_client")
+            if client is None:
+                st.error("Database connection is unavailable. Sign in again.")
+            else:
+                # This query runs with the signed-in Admin session; Supabase RLS remains authoritative.
+                response = (client.table("relationships")
+                            .select("id,data,owner_id,updated_at")
+                            .order("updated_at", desc=True).execute())
+                records = []
+                for row in response.data or []:
+                    data = row.get("data")
+                    if isinstance(data, dict):
+                        records.append(data)
+                st.session_state["dd_export_bytes"] = build_crm_excel(records)
+                st.session_state["dd_export_count"] = len(records)
+                st.session_state["dd_export_time"] = datetime.datetime.now().strftime("%d %b %Y, %I:%M %p")
+        except Exception as exc:
+            st.error("Could not prepare the export. Details: {}".format(exc))
+
+    if st.session_state.get("dd_export_bytes"):
+        st.success("Prepared {} relationship records. Generated {}.".format(
+            st.session_state.get("dd_export_count", 0), st.session_state.get("dd_export_time", "")))
+        st.download_button(
+            "Download Excel workbook (.xlsx)",
+            data=st.session_state["dd_export_bytes"],
+            file_name="AJ_Financial_DealDesk_CRM_{}.xlsx".format(datetime.date.today().isoformat()),
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary",
+            use_container_width=True,
+        )
+
+    st.markdown("<hr>", unsafe_allow_html=True)
+    st.markdown("<h4 style='font-family:Fraunces,serif;'>Login credentials & access</h4>", unsafe_allow_html=True)
+    st.write("Invite employees and assign either Admin or Team Member access. Public self-registration remains disabled.")
+    admin_client = get_server_admin_client()
+    if admin_client is None:
+        st.warning("Account invitations need a server-side Supabase service role key. Add it to Streamlit Cloud → App → Settings → Secrets under [supabase] as service_role_key. Never add this key to GitHub or share it in chat. The Excel export works independently of this setting.")
+        return
+
+    with st.form("admin_invite_user_form"):
+        invite_email = st.text_input("Employee email address")
+        display_name = st.text_input("Employee display name")
+        invite_role = st.selectbox("Access level", ["team", "admin"], format_func=lambda x: "Team Member" if x == "team" else "Admin")
+        invite_submit = st.form_submit_button("Send invitation", type="primary")
+    if invite_submit:
+        if not invite_email.strip() or "@" not in invite_email:
+            st.error("Enter a valid email address.")
+        elif not display_name.strip():
+            st.error("Enter the employee's display name.")
+        else:
+            try:
+                invited = admin_client.auth.admin.invite_user_by_email(invite_email.strip())
+                invited_user = getattr(invited, "user", None)
+                if invited_user is None and isinstance(invited, dict):
+                    invited_user = invited.get("user") or invited
+                user_id = getattr(invited_user, "id", None) if invited_user is not None else None
+                if not user_id and isinstance(invited_user, dict):
+                    user_id = invited_user.get("id")
+                if not user_id:
+                    raise RuntimeError("Supabase sent the invitation but did not return a user ID. Check Supabase Auth → Users before retrying.")
+                admin_client.table("user_roles").upsert({
+                    "user_id": user_id,
+                    "role": invite_role,
+                    "display_name": display_name.strip(),
+                }, on_conflict="user_id").execute()
+                st.success("Invitation sent to {} with {} access. They can set their own password from the invitation email.".format(
+                    invite_email.strip(), "Admin" if invite_role == "admin" else "Team Member"))
+            except Exception as exc:
+                st.error("Could not complete the invitation and role assignment. Check Supabase Auth → Users and user_roles before retrying to avoid duplicate invitations. Details: {}".format(exc))
+
+    try:
+        role_rows = (admin_client.table("user_roles")
+                     .select("user_id,role,display_name,created_at")
+                     .order("created_at", desc=False).execute().data or [])
+        st.markdown("<h4 style='font-family:Fraunces,serif;margin-top:20px;'>Assigned DealDesk accounts</h4>", unsafe_allow_html=True)
+        if role_rows:
+            st.dataframe(pd.DataFrame([{
+                "Display Name": row.get("display_name", ""),
+                "Role": "Admin" if row.get("role") == "admin" else "Team Member",
+                "User ID": row.get("user_id", ""),
+                "Created": row.get("created_at", ""),
+            } for row in role_rows]), use_container_width=True, hide_index=True)
+        else:
+            st.info("No role assignments were found in user_roles.")
+    except Exception as exc:
+        st.warning("Could not load account assignments. Details: {}".format(exc))
+
 def persist_and_rerun():
     """Save only changed records and detect edits made by another user."""
     try:
@@ -1323,6 +1540,10 @@ def main():
             st.rerun()
 
     VIEWS = ["Today","Growth","Pipeline","Relationships","Tasks","Documents","Reports"]
+    if st.session_state.get("dd_role") == "admin":
+        VIEWS.append("Admin")
+    if st.session_state.get("active_view") not in VIEWS:
+        st.session_state.active_view = "Today"
 
     # Route: Add form
     if st.session_state.show_add:
@@ -1343,7 +1564,8 @@ def main():
 
     dispatch = {"Today":render_today,"Growth":render_growth,"Pipeline":render_pipeline,
                 "Relationships":render_relationships,"Tasks":render_tasks,
-                "Documents":render_documents,"Reports":render_reports}
+                "Documents":render_documents,"Reports":render_reports,
+                "Admin":render_admin}
     dispatch[chosen]()
 
 
