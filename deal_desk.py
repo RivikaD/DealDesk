@@ -34,6 +34,7 @@ SIDEBAR   = "#0A0A0E"       # sidebar bg
 # ─────────────────────────────────────────────────────────────────────────────
 
 STAGES = [
+    {"id": "new_call_opened",   "label": "New Call Opened"},
     {"id": "discussion_ongoing", "label": "Discussion Ongoing"},
     {"id": "closed",             "label": "Closed (Onboarded)"},
     {"id": "not_interested",     "label": "Not Interested"},
@@ -41,7 +42,7 @@ STAGES = [
 STAGE_LABEL = {s["id"]: s["label"] for s in STAGES}
 
 RELATIONSHIP_TYPES = ["Individual", "Business", "NRI"]
-LEAD_SOURCES = ["Existing client", "Self leads", "Calling"]
+LEAD_SOURCES = ["Existing client", "Self leads", "Calling", "AJF Lead"]
 OWNERS = ["Rivika Dsilva", "Achint Jain", "Drishti", "Samraddhi", "Achal", "Tarun Ghore", "Unassigned"]
 PRODUCTS = [
     "MF SIP", "MF LUMPSUM", "INSURANCE - TERM", "INSURANCE - TRADITIONAL",
