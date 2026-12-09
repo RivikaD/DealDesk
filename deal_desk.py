@@ -1,4 +1,5 @@
 import streamlit as st
+import re
 import datetime
 import uuid
 import pandas as pd
@@ -33,29 +34,19 @@ SIDEBAR   = "#0A0A0E"       # sidebar bg
 # ─────────────────────────────────────────────────────────────────────────────
 
 STAGES = [
-    {"id": "new_lead",            "label": "New Lead"},
-    {"id": "contacted",           "label": "Contacted"},
-    {"id": "discovery",           "label": "Discovery"},
-    {"id": "financial_assessment","label": "Financial Assessment"},
-    {"id": "plan_in_progress",    "label": "Plan In Progress"},
-    {"id": "plan_presented",      "label": "Plan Presented"},
-    {"id": "decision_pending",    "label": "Decision Pending"},
-    {"id": "onboarding",          "label": "Onboarding"},
-    {"id": "active",              "label": "Active Relationship"},
-    {"id": "lost",                "label": "Lost / Not Proceeding"},
+    {"id": "discussion_ongoing", "label": "Discussion Ongoing"},
+    {"id": "closed",             "label": "Closed (Onboarded)"},
+    {"id": "not_interested",     "label": "Not Interested"},
 ]
 STAGE_LABEL = {s["id"]: s["label"] for s in STAGES}
 
-RELATIONSHIP_TYPES = [
-    "Individual", "Family", "HUF", "Business", "Private Limited",
-    "NRI", "Corporate", "Professional Referral", "Other",
+RELATIONSHIP_TYPES = ["Individual", "Business", "NRI"]
+LEAD_SOURCES = ["Existing client", "Self leads", "Calling"]
+OWNERS = ["Rivika Dsilva", "Achint Jain", "Drishti", "Samraddhi", "Achal", "Tarun Ghore", "Unassigned"]
+PRODUCTS = [
+    "MF SIP", "MF LUMPSUM", "INSURANCE - TERM", "INSURANCE - TRADITIONAL",
+    "INSURANCE - ULIP", "HEALTH INSURANCE", "SIF", "AIF", "PMS", "Others",
 ]
-LEAD_SOURCES = [
-    "Existing Client Referral", "Friend / Family", "LinkedIn", "Event",
-    "Walk-in", "Corporate / Employee Relationship", "CA / Professional Referral",
-    "Website", "Direct Enquiry", "Other",
-]
-OWNERS = ["Rivika Dsilva", "Achint Jain", "Drishti", "Samruddhi", "Achal"]
 
 DOCUMENT_TEMPLATES = {
     "Individual":          ["PAN Card","Aadhaar Card","Address Proof","Bank Statement","Photograph","Risk Profile Form"],
@@ -285,7 +276,7 @@ def build_docs(rel_type, pending_count=0):
             for i, n in enumerate(tpl)]
 
 def compute_health(rel):
-    if rel["stage"] == "lost": return "At Risk"
+    if rel["stage"] == "not_interested": return "At Risk"
     d = days_between(rel["lastActivity"])
     if d <= 14: return "Healthy"
     if d <= 30: return "Attention"
@@ -298,17 +289,15 @@ def compute_priority(rel):
     if v >= 10_000_000: score += 30; reasons.append("high estimated value")
     elif v >= 2_500_000: score += 18; reasons.append("meaningful estimated value")
     elif v > 0: score += 8
-    if rel["stage"] in ["decision_pending","plan_presented"]: score += 22; reasons.append("awaiting a decision")
-    if rel["stage"] == "onboarding":
-        p = sum(1 for d in rel.get("documents",[]) if d["status"] in ["Pending","Required"])
-        if p: score += 22; reasons.append("{} doc{} pending".format(p,"s" if p>1 else ""))
+    if rel["stage"] == "discussion_ongoing": score += 12; reasons.append("discussion in progress")
+    if rel["stage"] == "closed": score = max(0, score - 10)
     if lad >= 11: score += 25; reasons.append("{} days since last activity".format(lad))
     elif lad >= 5: score += 12; reasons.append("{} days since last activity".format(lad))
     ov = [t for t in rel.get("tasks",[]) if t["status"]!="Done" and t["dueDate"]<iso()]
     if ov: score += 20; n=len(ov); reasons.append("{} overdue follow-up{}".format(n,"s" if n>1 else ""))
     if rel.get("reviewStatus")=="Overdue": score += 18; reasons.append("review overdue")
     if rel.get("isReferralSource"): score += 4
-    if compute_health(rel)=="At Risk" and rel["stage"] not in ["active","lost"]: score += 6
+    if compute_health(rel)=="At Risk" and rel["stage"] not in ["closed","not_interested"]: score += 6
     return {"score": score, "reasons": reasons[:3]}
 
 def priority_tier(score):
@@ -464,7 +453,7 @@ def make_sample_data():
             "financial":{},"planning":{"planStatus":"In Progress" if r["stage"] in ["plan_in_progress","plan_presented","decision_pending","onboarding","active"] else "Not Started"},
             "documents":docs,"timeline":[
                 {"date":iso(-r["stageAgo"]-2),"type":"Created","text":"Relationship created via {}".format(r["leadSource"])},
-                {"date":iso(-r["lastActivityAgo"]),"type":"Interaction","text":"Last logged interaction \u2014 {}".format(STAGE_LABEL[r["stage"]])},
+                {"date":iso(-r["lastActivityAgo"]),"type":"Interaction","text":"Last logged interaction \u2014 {}".format(STAGE_LABEL.get(r["stage"], r["stage"]))},
             ],"tasks":tasks,"notes":"",
         })
     return out
@@ -496,7 +485,7 @@ def render_password_recovery():
     if not st.session_state.get("dd_recovery_verified"):
         token_hash = st.query_params.get("token_hash")
         recovery_type = st.query_params.get("type")
-        if not token_hash or recovery_type != "recovery":
+        if not token_hash or recovery_type not in ("recovery", "invite"):
             st.error("This password-reset link is incomplete or has expired. Return to sign in and request a new link.")
             if st.button("Back to sign in", use_container_width=True):
                 st.query_params.clear()
@@ -505,7 +494,7 @@ def render_password_recovery():
             return
         try:
             client = make_supabase_client()
-            verified = client.auth.verify_otp({"token_hash": token_hash, "type": "recovery"})
+            verified = client.auth.verify_otp({"token_hash": token_hash, "type": recovery_type})
             session = getattr(verified, "session", None)
             if not session:
                 st.error("We couldn't verify this reset link. Please request a new one.")
@@ -541,15 +530,19 @@ def render_password_recovery():
                 for key in ("dd_recovery_verified", "dd_recovery_access_token", "dd_recovery_refresh_token"):
                     st.session_state.pop(key, None)
                 clear_auth_state()
-                st.success("Your password has been updated. Please sign in with your new password.")
-                if st.button("Return to sign in", use_container_width=True):
-                    st.rerun()
+                st.session_state.pop("relationships", None)
+                st.session_state.pop("relationships_baseline", None)
+                st.session_state.pop("dd_export_bytes", None)
+                st.session_state["dd_password_updated"] = True
+                st.rerun()
             except Exception:
                 st.error("We couldn't update your password. Please request a new reset link and try again.")
     st.markdown("</div>", unsafe_allow_html=True)
 
 
 def render_login():
+    if st.session_state.pop("dd_password_updated", False):
+        st.success("Password updated. Please sign in with your new password.")
     st.markdown("<div style='max-width:460px;margin:7vh auto 0;'>", unsafe_allow_html=True)
     st.markdown("<div style='font-size:0.68rem;letter-spacing:2px;color:{};font-weight:700;'>AJ FINANCIAL</div>".format(SUBTEXT), unsafe_allow_html=True)
     st.markdown("<h1 style='font-family:Fraunces,serif;margin-top:4px;'>DealDesk</h1>", unsafe_allow_html=True)
@@ -637,6 +630,16 @@ def get_authenticated_client():
         return None
 
 
+def normalize_record(record):
+    record = copy.deepcopy(record)
+    old = record.get("stage")
+    mapping = {"new_lead":"discussion_ongoing", "contacted":"discussion_ongoing", "discovery":"discussion_ongoing", "financial_assessment":"discussion_ongoing", "plan_in_progress":"discussion_ongoing", "plan_presented":"discussion_ongoing", "decision_pending":"discussion_ongoing", "onboarding":"discussion_ongoing", "active":"closed", "lost":"not_interested"}
+    if old in mapping:
+        record.setdefault("legacyStage", old)
+        record["stage"] = mapping[old]
+    return record
+
+
 def load_relationships_from_supabase(client):
     """Load only rows permitted by Supabase RLS and retain their owner UUID."""
     response = (
@@ -649,7 +652,7 @@ def load_relationships_from_supabase(client):
     for row in response.data or []:
         record = row.get("data")
         if isinstance(record, dict) and record.get("id"):
-            record = copy.deepcopy(record)
+            record = normalize_record(record)
             record["_owner_id"] = row.get("owner_id")
             relationships.append(record)
     return relationships
@@ -704,7 +707,7 @@ def build_crm_excel(records):
             "Relationship Type": r.get("type", ""),
             "Phone": r.get("phone", ""),
             "Email": r.get("email", ""),
-            "Address / Location": r.get("location", ""),
+            "Address / Location": r.get("address") or r.get("location", ""),
             "Owner": r.get("owner", ""),
             "Stage": STAGE_LABEL.get(r.get("stage"), r.get("stage", "")),
             "Lead Source": r.get("leadSource", ""),
@@ -817,7 +820,7 @@ def render_admin():
                 for row in response.data or []:
                     data = row.get("data")
                     if isinstance(data, dict):
-                        records.append(data)
+                        records.append(normalize_record(data))
                 st.session_state["dd_export_bytes"] = build_crm_excel(records)
                 st.session_state["dd_export_count"] = len(records)
                 st.session_state["dd_export_time"] = datetime.datetime.now().strftime("%d %b %Y, %I:%M %p")
@@ -838,42 +841,34 @@ def render_admin():
 
     st.markdown("<hr>", unsafe_allow_html=True)
     st.markdown("<h4 style='font-family:Fraunces,serif;'>Login credentials & access</h4>", unsafe_allow_html=True)
-    st.write("Invite employees and assign either Admin or Team Member access. Public self-registration remains disabled.")
+    st.write("Create accounts directly. Share temporary passwords securely; no email is sent.")
     admin_client = get_server_admin_client()
     if admin_client is None:
-        st.warning("Account invitations need a server-side Supabase service role key. Add it to Streamlit Cloud → App → Settings → Secrets under [supabase] as service_role_key. Never add this key to GitHub or share it in chat. The Excel export works independently of this setting.")
+        st.warning("Account management requires the server-side Supabase secret key.")
         return
-
-    with st.form("admin_invite_user_form"):
-        invite_email = st.text_input("Employee email address")
-        display_name = st.text_input("Employee display name")
-        invite_role = st.selectbox("Access level", ["team", "admin"], format_func=lambda x: "Team Member" if x == "team" else "Admin")
-        invite_submit = st.form_submit_button("Send invitation", type="primary")
-    if invite_submit:
-        if not invite_email.strip() or "@" not in invite_email:
-            st.error("Enter a valid email address.")
-        elif not display_name.strip():
-            st.error("Enter the employee's display name.")
+    with st.form("admin_create_user", clear_on_submit=True):
+        email = st.text_input("Employee email address")
+        name = st.text_input("Employee display name")
+        password = st.text_input("Temporary password", type="password")
+        role = st.selectbox("Access level", ["team", "admin"])
+        submitted = st.form_submit_button("Create employee account")
+    if submitted:
+        if "@" not in email or not name.strip() or len(password) < 12:
+            st.error("Enter a valid email, name and password of at least 12 characters.")
         else:
+            uid = None
             try:
-                invited = admin_client.auth.admin.invite_user_by_email(invite_email.strip())
-                invited_user = getattr(invited, "user", None)
-                if invited_user is None and isinstance(invited, dict):
-                    invited_user = invited.get("user") or invited
-                user_id = getattr(invited_user, "id", None) if invited_user is not None else None
-                if not user_id and isinstance(invited_user, dict):
-                    user_id = invited_user.get("id")
-                if not user_id:
-                    raise RuntimeError("Supabase sent the invitation but did not return a user ID. Check Supabase Auth → Users before retrying.")
-                admin_client.table("user_roles").upsert({
-                    "user_id": user_id,
-                    "role": invite_role,
-                    "display_name": display_name.strip(),
-                }, on_conflict="user_id").execute()
-                st.success("Invitation sent to {} with {} access. They can set their own password from the invitation email.".format(
-                    invite_email.strip(), "Admin" if invite_role == "admin" else "Team Member"))
-            except Exception as exc:
-                st.error("Could not complete the invitation and role assignment. Check Supabase Auth → Users and user_roles before retrying to avoid duplicate invitations. Details: {}".format(exc))
+                result = admin_client.auth.admin.create_user({"email": email.strip(), "password": password, "email_confirm": True, "app_metadata": {"dealdesk_password_pending": True}})
+                uid = result.user.id
+                admin_client.table("user_roles").insert({"user_id": uid, "role": role, "display_name": name.strip()}).execute()
+                st.success("Account created. Share the temporary password securely.")
+            except Exception:
+                if uid:
+                    try:
+                        admin_client.auth.admin.delete_user(uid)
+                    except Exception:
+                        st.warning("Account cleanup failed. Check Supabase Auth before retrying.")
+                st.error("Account creation failed. Check whether the email already exists and verify Supabase configuration.")
 
     try:
         role_rows = (admin_client.table("user_roles")
@@ -891,6 +886,54 @@ def render_admin():
             st.info("No role assignments were found in user_roles.")
     except Exception as exc:
         st.warning("Could not load account assignments. Details: {}".format(exc))
+
+    if locals().get('role_rows'):
+        choices = {str(r["user_id"]): r.get("display_name", "") + " — " + str(r["user_id"]) for r in role_rows if str(r["user_id"]) != str(st.session_state.get("dd_user_id"))}
+        if choices:
+            with st.form("admin_reset_password", clear_on_submit=True):
+                target = st.selectbox("Employee to reset", list(choices), format_func=lambda x: choices[x])
+                temp = st.text_input("New temporary password", type="password")
+                reset = st.form_submit_button("Reset employee password")
+            if reset:
+                if len(temp) < 12:
+                    st.error("Use at least 12 characters.")
+                else:
+                    try:
+                        admin_client.auth.admin.update_user_by_id(target, {"password": temp, "app_metadata": {"dealdesk_password_pending": True}})
+                        st.success("Password reset. Share the new temporary password securely.")
+                    except Exception:
+                        st.error("Password reset failed.")
+
+
+def render_change_password(client, required=False):
+    st.subheader("Set your new password" if required else "Change password")
+    with st.form("dd_change_password", clear_on_submit=True):
+        current = st.text_input("Current password", type="password")
+        new = st.text_input("New password", type="password")
+        confirm = st.text_input("Confirm new password", type="password")
+        submit = st.form_submit_button("Update password")
+    if submit:
+        if len(new) < 12 or new != confirm or new == current:
+            st.error("Use a different password of at least 12 characters and confirm it correctly.")
+            return
+        try:
+            check = make_supabase_client()
+            check.auth.sign_in_with_password({"email": st.session_state["dd_email"], "password": current})
+            check.auth.update_user({"password": new})
+            if required:
+                server = get_server_admin_client()
+                if server is None:
+                    raise RuntimeError("Missing server key")
+                server.auth.admin.update_user_by_id(st.session_state["dd_user_id"], {"app_metadata": {"dealdesk_password_pending": False}})
+            check.auth.sign_out()
+            clear_auth_state()
+            for key in ("relationships", "relationships_baseline", "dd_export_bytes", "supabase_client", "dd_change_password_open"):
+                st.session_state.pop(key, None)
+            st.session_state["dd_password_updated"] = True
+            st.rerun()
+        except Exception:
+            st.error("Password update could not be completed. If your old password no longer works, try the new password or contact your Admin.")
+
 
 def persist_and_rerun():
     """Save only changed records and detect edits made by another user."""
@@ -915,7 +958,7 @@ def persist_and_rerun():
             previous = baseline.get(record_id)
             if record != previous:
                 # Avoid silently overwriting another user's newer edit.
-                if previous is not None and latest.get(record_id, {}).get("data") != {k: v for k, v in previous.items() if k != "_owner_id"}:
+                if previous is not None and normalize_record(latest.get(record_id, {}).get("data") or {}) != {k: v for k, v in previous.items() if k != "_owner_id"}:
                     st.session_state.relationships = load_relationships_from_supabase(client)
                     st.session_state.relationships_baseline = copy.deepcopy(st.session_state.relationships)
                     st.error("This record was updated by another user while you were viewing it. The latest version has been reloaded; please review your change and try again.")
@@ -973,7 +1016,7 @@ def render_today():
     st.markdown('<p class="dd-section-sub">Here\'s where AJ Financial\'s business stands today.</p>', unsafe_allow_html=True)
 
     rels = st.session_state.relationships
-    active = [r for r in rels if r["stage"]!="lost"]
+    active = [r for r in rels if r["stage"]!="not_interested"]
     enriched = sorted([{"r":r,"p":compute_priority(r)} for r in active], key=lambda x:x["p"]["score"], reverse=True)
     attention = [e for e in enriched if e["p"]["score"]>=30]
     total_val = sum(r.get("opportunityValue") or 0 for r in rels)
@@ -981,7 +1024,7 @@ def render_today():
     proposals   = [r for r in rels if r.get("proposalStatus")=="Awaiting Decision"]
     stale_count = len([r for r in active if days_between(r["stageEnteredDate"])>10])
     reviews_due = [r for r in rels if r.get("reviewStatus")=="Overdue"]
-    doc_blockers= [r for r in rels if r["stage"]=="onboarding" and any(d["status"]=="Pending" for d in r["documents"])]
+    doc_blockers= [r for r in rels if r["stage"]=="closed" and any(d["status"]=="Pending" for d in r["documents"])]
 
     cols = st.columns(6, gap="small")
     kpis = [
@@ -1033,7 +1076,7 @@ def render_today():
     with col3:
         st.markdown('<h4 style="font-family:Fraunces,serif;color:{};margin-bottom:12px;">&#128196; Documentation blockers</h4>'.format(TEXT), unsafe_allow_html=True)
         if not doc_blockers:
-            st.markdown(empty_state("No onboarding blocked.", "Documentation is on track."), unsafe_allow_html=True)
+            st.markdown(empty_state("No pending documentation.", "Documentation is up to date."), unsafe_allow_html=True)
         else:
             for r in doc_blockers:
                 p = sum(1 for d in r["documents"] if d["status"]=="Pending")
@@ -1045,13 +1088,13 @@ def render_growth():
     st.markdown('<p class="dd-section-sub">How AJ Financial is growing \u2014 and where it\'s getting stuck.</p>', unsafe_allow_html=True)
 
     rels   = st.session_state.relationships
-    active = [r for r in rels if r["stage"]!="lost"]
+    active = [r for r in rels if r["stage"]!="not_interested"]
     total_val = sum(r.get("opportunityValue") or 0 for r in active)
     high_pri  = [r for r in active if compute_priority(r)["score"]>=55]
     stale     = [r for r in active if days_between(r["stageEnteredDate"])>10]
     now       = datetime.date.today()
     new_month = [r for r in rels if datetime.datetime.strptime(r["createdDate"],"%Y-%m-%d").date().month==now.month]
-    won       = [r for r in rels if r["stage"]=="active"]
+    won       = [r for r in rels if r["stage"]=="closed"]
 
     cols = st.columns(6, gap="small")
     for col, (lbl, val) in zip(cols, [
@@ -1066,9 +1109,9 @@ def render_growth():
     st.markdown("<hr>", unsafe_allow_html=True)
     sources = list({r["leadSource"] for r in rels})
     stats = sorted([{"Source":s,"Leads":len([r for r in rels if r["leadSource"]==s]),
-                     "Qualified":len([r for r in rels if r["leadSource"]==s and r["stage"]!="new_lead"]),
-                     "Converted":len([r for r in rels if r["leadSource"]==s and r["stage"]=="active"]),
-                     "Rate (%)":round(len([r for r in rels if r["leadSource"]==s and r["stage"]=="active"])/
+                     "Qualified":len([r for r in rels if r["leadSource"]==s and r["stage"]=="closed"]),
+                     "Converted":len([r for r in rels if r["leadSource"]==s and r["stage"]=="closed"]),
+                     "Rate (%)":round(len([r for r in rels if r["leadSource"]==s and r["stage"]=="closed"])/
                                       max(len([r for r in rels if r["leadSource"]==s]),1)*100)}
                     for s in sources], key=lambda x:x["Leads"], reverse=True)
 
@@ -1087,9 +1130,9 @@ def render_growth():
 
     st.markdown("<hr>", unsafe_allow_html=True)
     col1, col2, col3 = st.columns(3, gap="medium")
-    stalled   = sorted([r for r in active if days_between(r["stageEnteredDate"])>10 and r["stage"]!="onboarding"],
+    stalled   = sorted([r for r in active if days_between(r["stageEnteredDate"])>10 and r["stage"]=="discussion_ongoing"],
                        key=lambda r: days_between(r["stageEnteredDate"]), reverse=True)
-    dormant   = [r for r in rels if r.get("isDormant") or r["stage"]=="lost"]
+    dormant   = [r for r in rels if r.get("isDormant") or r["stage"]=="not_interested"]
     expansion = [r for r in rels if r.get("isExpansionOpportunity")]
 
     with col1:
@@ -1127,8 +1170,8 @@ def render_pipeline():
     rels = st.session_state.relationships
     c1, c2, c3 = st.columns(3, gap="small")
     search  = c1.text_input("&#128269; Search", placeholder="Search relationships\u2026", label_visibility="collapsed", key="pipe_search")
-    owner_f = c2.selectbox("Owner", ["All"]+OWNERS, key="pipe_owner", label_visibility="collapsed")
-    type_f  = c3.selectbox("Type",  ["All"]+RELATIONSHIP_TYPES, key="pipe_type", label_visibility="collapsed")
+    owner_f = c2.selectbox("Owner", ["All"]+sorted({r["owner"] for r in rels}), key="pipe_owner", label_visibility="collapsed")
+    type_f  = c3.selectbox("Type",  ["All"]+sorted(set(RELATIONSHIP_TYPES) | {r["type"] for r in rels}), key="pipe_type", label_visibility="collapsed")
 
     filtered = [r for r in rels
                 if (not search or search.lower() in r["name"].lower())
@@ -1190,6 +1233,9 @@ def render_relationships():
               "Value":format_value(r.get("opportunityValue")) or "\u2014",
               "Age (days)":days_between(r["stageEnteredDate"]),"Health":compute_health(r),"_id":r["id"]}
              for r in st.session_state.relationships]
+    if not data:
+        st.info("No relationships found.")
+        return
     df = pd.DataFrame(data)
     event = st.dataframe(df.drop(columns=["_id"]), use_container_width=True, hide_index=True,
                          selection_mode="single-row", on_select="rerun", key="rel_table")
@@ -1280,7 +1326,7 @@ def render_reports():
     st.markdown('<p class="dd-section-sub">A founder\'s view of the whole business, in one screen.</p>', unsafe_allow_html=True)
 
     rels   = st.session_state.relationships
-    active = [r for r in rels if r["stage"]!="lost"]
+    active = [r for r in rels if r["stage"]!="not_interested"]
     by_src = {}
     for r in rels: by_src[r["leadSource"]] = by_src.get(r["leadSource"],0)+1
     fresh  = sum(1 for r in active if stage_age_status(days_between(r["stageEnteredDate"]))["tone"]=="fresh")
@@ -1290,7 +1336,7 @@ def render_reports():
                "overdue":sum(1 for r in rels if r["owner"]==o for t in r["tasks"] if t["status"]!="Done" and t["dueDate"]<iso())}
               for o in OWNERS]
 
-    col1, col2, col3 = st.columns(3, gap="medium")
+    col1, col2 = st.columns(2, gap="medium")
     with col1:
         st.markdown('<h4 style="font-family:Fraunces,serif;">Lead sources</h4>', unsafe_allow_html=True)
         for s, c in sorted(by_src.items(), key=lambda x:x[1], reverse=True):
@@ -1303,17 +1349,8 @@ def render_reports():
             st.markdown('<div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid {BORDER};">'
                         '<span style="color:{s};">{lbl}</span>{b}</div>'.format(
                             BORDER=BORDER, s=SUBTEXT, lbl=lbl, b=badge(str(val),clr,bg)), unsafe_allow_html=True)
-    with col3:
-        st.markdown('<h4 style="font-family:Fraunces,serif;">Team workload</h4>', unsafe_allow_html=True)
-        for o in by_own:
-            clr = RED if o["overdue"]>0 else TEXT
-            txt = "{} rels".format(o["count"]) + (" &middot; {} overdue".format(o["overdue"]) if o["overdue"] else "")
-            st.markdown('<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid {BORDER};">'
-                        '<span style="color:{s};">{own}</span><span style="color:{c};">{txt}</span></div>'.format(
-                            BORDER=BORDER, s=SUBTEXT, own=o["owner"], c=clr, txt=txt), unsafe_allow_html=True)
-
     st.markdown("<hr>", unsafe_allow_html=True)
-    blocked    = [r for r in rels if r["stage"]=="onboarding" and any(d["status"]=="Pending" for d in r["documents"])]
+    blocked    = [r for r in rels if r["stage"]=="closed" and any(d["status"]=="Pending" for d in r["documents"])]
     reviews    = [r for r in rels if r.get("reviewStatus")=="Overdue"]
     high       = [r for r in active if compute_priority(r)["score"]>=55]
     expan      = [r for r in rels if r.get("isExpansionOpportunity") or r.get("isReferralSource")]
@@ -1334,49 +1371,127 @@ def render_reports():
 
 def render_add_form():
     st.markdown("<h2 style='font-family:Fraunces,serif;'>Add Relationship</h2>", unsafe_allow_html=True)
+    st.markdown('<p class="dd-section-sub">Complete all required fields before adding the relationship.</p>', unsafe_allow_html=True)
     if st.button("\u2190 Cancel"):
         st.session_state.show_add = False
         persist_and_rerun()
 
-    with st.form("add_rel_form"):
-        name = st.text_input("Name *")
+    with st.container():
+        name = st.text_input("Name *", placeholder="Full name / entity name")
         c1, c2 = st.columns(2)
         type_val = c1.selectbox("Relationship type *", RELATIONSHIP_TYPES)
         source   = c2.selectbox("Lead source *", LEAD_SOURCES)
-        stage    = c2.selectbox("Stage *", [s["label"] for s in STAGES])
+        stage    = c1.selectbox("Stage *", [s["label"] for s in STAGES])
         c3, c4   = st.columns(2)
-        phone    = c3.text_input("Phone")
-        email    = c4.text_input("Email")
-        val      = st.number_input("Estimated opportunity value (\u20b9)", min_value=0, step=100000)
-        nxt      = st.text_input("Next action")
-        fdate    = st.date_input("Follow-up date", value=datetime.date.today()+datetime.timedelta(days=3))
-        notes    = st.text_area("Notes")
-        submitted = st.form_submit_button("Add relationship", type="primary")
+        phone    = c3.text_input("Phone *", placeholder="Contact number, including country code if applicable")
+        email    = c4.text_input("Email *", placeholder="Email address")
+        address  = st.text_area("Complete address *", placeholder="Flat / building, street, area, city, state, PIN code")
+        val      = st.number_input("Estimated opportunity value (₹) *", min_value=0, step=100000, value=0)
+        products_selected = st.multiselect("Product discussed *", PRODUCTS, placeholder="Select one or more products")
+        other_product = ""
+        if "Others" in products_selected:
+            other_product = st.text_input("Please specify the other product *", placeholder="Enter product / service")
+        fdate    = st.date_input("Next follow-up date *", value=datetime.date.today()+datetime.timedelta(days=3), min_value=datetime.date.today())
+        notes    = st.text_area("Notes *", placeholder="Add the key discussion points and relevant context")
+        submitted = st.button("Add relationship", type="primary")
 
     if submitted:
-        if not name.strip():
-            st.error("Name is required.")
-        elif not st.session_state.get("dd_user_id"):
-            st.error("Your signed-in user ID could not be verified. Please sign out and sign in again.")
+        missing = []
+        if not name.strip(): missing.append("Name")
+        if not phone.strip():
+            missing.append("Phone")
+        elif not 7 <= len(re.sub(r"\D", "", phone)) <= 15:
+            missing.append("Valid phone number (7–15 digits)")
+        if not email.strip(): missing.append("Email")
+        elif "@" not in email.strip() or "." not in email.strip().split("@")[-1]:
+            missing.append("Valid email address")
+        if not address.strip(): missing.append("Complete address")
+        if not products_selected: missing.append("Product discussed")
+        if "Others" in products_selected and not other_product.strip():
+            missing.append("Please specify the other product")
+        if not notes.strip(): missing.append("Notes")
+        if val <= 0: missing.append("Estimated opportunity value")
+        if fdate < datetime.date.today(): missing.append("Next follow-up date")
+        if missing:
+            st.error("Please complete all mandatory fields: {}.".format(", ".join(missing)))
         else:
             new_id   = "r{}-{}".format(len(st.session_state.relationships)+1, uuid.uuid4().hex[:6])
             stage_id = next(s["id"] for s in STAGES if s["label"]==stage)
-            owner = st.session_state.get("dd_display_name") or st.session_state.get("dd_email", "Team Member")
+            # Login integration will populate this session value from the authenticated user's profile.
+            # Until authentication is implemented, new development records are clearly marked Unassigned.
+            owner = st.session_state.get("dd_display_name") or st.session_state.get("dd_email")
             owner_id = st.session_state.get("dd_user_id")
+            if not owner_id:
+                st.error("Sign in again before adding a relationship.")
+                return
+            products = [p for p in products_selected if p != "Others"]
+            if "Others" in products_selected:
+                products.append("Others: {}".format(other_product.strip()))
             rel = {"id":new_id,"name":name.strip(),"type":type_val,"owner":owner,"_owner_id":owner_id,"leadSource":source,
                    "stage":stage_id,"stageEnteredDate":iso(),"lastActivity":iso(),"createdDate":iso(),
-                   "opportunityValue":int(val) if val else None,"opportunityType":"New Business","probability":None,
-                   "phone":phone,"email":email,"location":"","proposalStatus":None,"reviewStatus":None,
+                   "opportunityValue":int(val),"opportunityType":"New Business","probability":None,
+                   "phone":phone.strip(),"email":email.strip(),"location":"","address":address.strip(),
+                   "productsDiscussed":products,"nextFollowUpDate":fdate.isoformat(),
+                   "proposalStatus":None,"reviewStatus":None,
                    "isReferralSource":False,"isExpansionOpportunity":False,"isDormant":False,
                    "referredBy":None,"linkedTo":[],"financial":{},"planning":{"planStatus":"Not Started"},
                    "documents":build_docs(type_val,0),
                    "timeline":[{"date":iso(),"type":"Created","text":"Relationship created via {}".format(source)}],
-                   "tasks":[{"id":new_id+"-t1","text":nxt,"owner":owner,"dueDate":fdate.isoformat(),"priority":"Medium","status":"Open"}] if nxt.strip() else [],
-                   "notes":notes}
+                   "tasks":[],
+                   "notes":notes.strip()}
             st.session_state.relationships.insert(0, rel)
             st.session_state.show_add   = False
             st.session_state.active_view = "Relationships"
             persist_and_rerun()
+
+
+def render_relationship_delete(rel):
+    """Delete one relationship using the signed-in admin's RLS-protected session."""
+    if st.session_state.get("dd_role") != "admin":
+        return
+    rid = str(rel["id"])
+    with st.expander("Delete relationship"):
+        st.warning("This permanently deletes this relationship and its associated CRM tasks, documents and activity history stored in the record. This cannot be undone.")
+        st.write("Relationship:", rel.get("name", rid))
+        confirmed = st.checkbox("I confirm that I want to permanently delete this relationship.", key="delete_confirm_" + rid)
+        if not st.button("Permanently delete relationship", key="delete_rel_" + rid, disabled=not confirmed):
+            return
+        client = st.session_state.get("supabase_client")
+        if client is None:
+            st.error("Database connection is unavailable. Please sign in again.")
+            return
+        try:
+            rows = (client.table("relationships").select("id,data,owner_id,updated_at")
+                    .eq("id", rid).execute()).data or []
+            if len(rows) != 1:
+                st.error("Relationship not found or access denied. Sign in again to refresh your records.")
+                return
+            row = rows[0]
+            expected = {k: v for k, v in rel.items() if k != "_owner_id"}
+            if normalize_record(row.get("data") or {}) != expected or row.get("owner_id") != rel.get("_owner_id"):
+                st.error("This relationship has changed. Sign in again to review its latest details before deleting.")
+                return
+            query = client.table("relationships").delete().eq("id", rid)
+            if row.get("updated_at") is None:
+                query = query.is_("updated_at", "null")
+            else:
+                query = query.eq("updated_at", row["updated_at"])
+            deleted = query.execute().data or []
+            if not any(str(item.get("id")) == rid for item in deleted):
+                st.error("Deletion was not confirmed. The record may have changed or database permissions may prevent deletion.")
+                return
+        except Exception as exc:
+            st.error("Deletion could not be confirmed. Refresh your records before retrying. Details: {}".format(exc))
+            return
+        # Clear stale records and prepared exports; do not upsert the deleted row.
+        st.session_state.pop("relationships", None)
+        st.session_state.pop("relationships_baseline", None)
+        for key in ("dd_export_bytes", "dd_export_count", "dd_export_time"):
+            st.session_state.pop(key, None)
+        st.session_state.selected_profile = None
+        st.session_state.active_view = "Today"
+        st.session_state["dd_delete_notice"] = "Relationship deleted successfully."
+        st.rerun()
 
 
 def render_profile():
@@ -1400,6 +1515,8 @@ def render_profile():
             pri=pri_badge(p["score"]),
             h=health_dot(health)),
         unsafe_allow_html=True)
+
+    render_relationship_delete(rel)
 
     # Next action box
     next_t   = next((t for t in rel["tasks"] if t["status"]!="Done"), None)
@@ -1429,6 +1546,10 @@ def render_profile():
                     ps='<div style="font-size:0.8rem;color:{};margin-top:8px;">Proposal: {}</div>'.format(SUBTEXT,rel["proposalStatus"]) if rel.get("proposalStatus") else "",
                     rb='<div style="font-size:0.8rem;color:{};margin-top:4px;">Referred by: {}</div>'.format(SUBTEXT,rel["referredBy"]) if rel.get("referredBy") else ""),
                 unsafe_allow_html=True)
+
+        st.write("Address:", rel.get("address") or rel.get("location") or "Not recorded")
+        st.write("Products discussed:", ", ".join(rel.get("productsDiscussed") or []))
+        st.write("Next follow-up:", rel.get("nextFollowUpDate") or "Not recorded")
 
         # Tasks
         st.markdown('<h4 style="font-family:Fraunces,serif;margin-top:20px;">Tasks</h4>', unsafe_allow_html=True)
@@ -1506,14 +1627,20 @@ def render_profile():
 # ═══════════════════════════════════════════════════════════════════════════════
 def main():
     inject_css()
-    if st.query_params.get("type") == "recovery" or st.session_state.get("dd_recovery_verified"):
+    if st.query_params.get("type") in ("recovery", "invite") or st.session_state.get("dd_recovery_verified"):
         render_password_recovery()
         return
     client = get_authenticated_client()
     if client is None:
         render_login()
         return
+    user = client.auth.get_user().user
+    if (user.app_metadata or {}).get("dealdesk_password_pending"):
+        render_change_password(client, required=True)
+        return
     init_state(client)
+    if st.session_state.get("dd_delete_notice"):
+        st.success(st.session_state.pop("dd_delete_notice"))
 
     # Sidebar
     st.sidebar.markdown(
@@ -1536,8 +1663,19 @@ def main():
         finally:
             clear_auth_state()
             st.session_state.pop("relationships", None)
+            st.session_state.pop("relationships_baseline", None)
+            st.session_state.pop("dd_export_bytes", None)
             st.session_state.pop("supabase_client", None)
             st.rerun()
+
+    if st.sidebar.button("Change password"):
+        st.session_state["dd_change_password_open"] = True
+    if st.session_state.get("dd_change_password_open"):
+        if st.button("Cancel password change"):
+            st.session_state.pop("dd_change_password_open", None)
+            st.rerun()
+        render_change_password(client)
+        return
 
     VIEWS = ["Today","Growth","Pipeline","Relationships","Tasks","Documents","Reports"]
     if st.session_state.get("dd_role") == "admin":
