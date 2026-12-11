@@ -39,6 +39,7 @@ STAGES = [
     {"id": "closed",             "label": "Closed (Onboarded)"},
     {"id": "not_interested",     "label": "Not Interested"},
 ]
+OPEN_STAGES = ("new_call_opened", "discussion_ongoing")
 STAGE_LABEL = {s["id"]: s["label"] for s in STAGES}
 
 RELATIONSHIP_TYPES = ["Individual", "Business", "NRI"]
@@ -50,7 +51,7 @@ PRODUCTS = [
 ]
 
 DOCUMENT_TEMPLATES = {
-    "Individual":          ["PAN Card","Aadhaar Card","Address Proof","Bank Statement","Photograph","Risk Profile Form"],
+    "Individual":          ["PAN Card","Aadhaar Card","Address Proof","Bank Statement","Photograph","Risk Profiling"],
     "Family":              ["PAN Cards (all members)","Aadhaar Cards","Address Proof","Family Declaration","Bank Statements"],
     "HUF":                 ["HUF PAN Card","HUF Deed","Karta Identity Proof","Bank Statement","Coparcener Details"],
     "Business":            ["Business PAN","Registration Certificate","Proprietorship / Partnership Proof","Bank Statement","Authorised Signatory ID"],
@@ -254,8 +255,8 @@ def days_between(date_str):
     return (datetime.date.today() - datetime.datetime.strptime(date_str, "%Y-%m-%d").date()).days
 
 def stage_age_status(days):
-    if days <= 4:  return {"label": "Fresh",  "tone": "fresh"}
-    if days <= 10: return {"label": "Aging",  "tone": "aging"}
+    if days <= 1:  return {"label": "Fresh",  "tone": "fresh"}
+    if days <= 2: return {"label": "Aging",  "tone": "aging"}
     return             {"label": "Stale",  "tone": "stale"}
 
 def tone_color(tone): return RED if tone=="stale" else AMBER if tone=="aging" else SUBTEXT
@@ -468,6 +469,11 @@ def make_supabase_client():
 
 
 def clear_auth_state():
+    for key in list(st.session_state.keys()):
+        if key.startswith(("dd_saved_widget_", "move_", "doc_", "risk_", "docs_risk_", "dd_navigation")):
+            st.session_state.pop(key, None)
+    for key in ("supabase_client", "relationships", "relationships_baseline", "dd_password_pending", "dd_export_bytes", "selected_profile", "show_add"):
+        st.session_state.pop(key, None)
     for key in ("dd_access_token", "dd_refresh_token", "dd_user_id", "dd_email", "dd_role", "dd_display_name"):
         st.session_state.pop(key, None)
 
@@ -567,6 +573,7 @@ def render_login():
                     st.session_state["dd_refresh_token"] = session.refresh_token
                     st.session_state["dd_user_id"] = session.user.id
                     st.session_state["dd_email"] = session.user.email or email.strip()
+                    st.session_state["supabase_client"] = client
                     st.rerun()
             except Exception as exc:
                 st.error("Unable to sign in. Check your email and password. Details: {}".format(exc))
@@ -593,12 +600,19 @@ def get_authenticated_client():
     if not st.session_state.get("dd_access_token") or not st.session_state.get("dd_refresh_token"):
         return None
     try:
-        client = make_supabase_client()
-        response = client.auth.set_session(
-            st.session_state["dd_access_token"],
-            st.session_state["dd_refresh_token"],
-        )
-        session = response.session
+        client = st.session_state.get("supabase_client") or make_supabase_client()
+        # Reuse the authenticated session when it is still valid. Supabase
+        # user and role verification below remain mandatory on every run.
+        session = client.auth.get_session()
+        if (not session or not session.user
+                or str(session.user.id) != str(st.session_state.get("dd_user_id"))
+                or not session.expires_at
+                or session.expires_at <= datetime.datetime.now(datetime.timezone.utc).timestamp() + 60):
+            response = client.auth.set_session(
+                st.session_state["dd_access_token"],
+                st.session_state["dd_refresh_token"],
+            )
+            session = response.session
         if session:
             st.session_state["dd_access_token"] = session.access_token
             st.session_state["dd_refresh_token"] = session.refresh_token
@@ -621,9 +635,13 @@ def get_authenticated_client():
             return None
         st.session_state["dd_user_id"] = user.id
         st.session_state["dd_email"] = user.email or st.session_state.get("dd_email", "")
+        if st.session_state.get("dd_role") != roles[0]["role"]:
+            for key in ("relationships", "relationships_baseline", "dd_export_bytes", "selected_profile", "show_add"):
+                st.session_state.pop(key, None)
         st.session_state["dd_role"] = roles[0]["role"]
         st.session_state["dd_display_name"] = roles[0].get("display_name") or user.email or "Team Member"
         st.session_state["supabase_client"] = client
+        st.session_state["dd_password_pending"] = bool((user.app_metadata or {}).get("dealdesk_password_pending"))
         return client
     except Exception as exc:
         clear_auth_state()
@@ -717,7 +735,8 @@ def build_crm_excel(records):
             "Notes": r.get("notes", ""),
         }
         relationships.append(common | {
-            "Next Follow-up": r.get("nextFollowUpDate", r.get("followUpDate", "")),
+            "Next Follow-up": followup_date(r),
+            "Risk Profiling": r.get("riskProfiling", ""),
             "Referred By": r.get("referredBy", ""),
             "Dormant": r.get("isDormant", False),
             "Referral Source": r.get("isReferralSource", False),
@@ -751,7 +770,7 @@ def build_crm_excel(records):
                              "Activity": item.get("text", "")})
         for d in r.get("documents", []) or []:
             documents.append({"Relationship ID": rid, "Relationship Name": r.get("name", ""),
-                              "Document": d.get("name", ""), "Status": d.get("status", "")})
+                              "Document": "Risk Profiling" if d.get("name") == "Risk Profile Form" else d.get("name", ""), "Status": d.get("status", "")})
         for link in r.get("linkedTo", []) or []:
             links.append({"Relationship ID": rid, "Relationship Name": r.get("name", ""),
                           "Linked Relationship ID": link.get("id", ""),
@@ -936,7 +955,7 @@ def render_change_password(client, required=False):
             st.error("Password update could not be completed. If your old password no longer works, try the new password or contact your Admin.")
 
 
-def persist_and_rerun():
+def persist_and_rerun(force_refresh=False):
     """Save only changed records and detect edits made by another user."""
     try:
         client = st.session_state.get("supabase_client")
@@ -947,6 +966,14 @@ def persist_and_rerun():
         baseline_records = st.session_state.get("relationships_baseline", [])
         baseline = {str(record["id"]): record for record in baseline_records if record.get("id")}
         current = {str(record["id"]): record for record in st.session_state.relationships if record.get("id")}
+
+        if current == baseline:
+            if force_refresh:
+                refreshed = load_relationships_from_supabase(client)
+                st.session_state.relationships = refreshed
+                st.session_state.relationships_baseline = copy.deepcopy(refreshed)
+            st.rerun()
+            return
 
         latest_response = client.table("relationships").select("id,data,owner_id").execute()
         latest = {
@@ -1010,78 +1037,75 @@ def update_rel(rid, updates):
 # VIEWS
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def followup_date(r):
+    return r.get("nextFollowUpDate", r.get("followUpDate")) or ""
+
+
+def dashboard_groups(rels):
+    opened = [r for r in rels if r["stage"] in OPEN_STAGES]
+    closed = [r for r in rels if r["stage"] == "closed"]
+    lost = [r for r in rels if r["stage"] == "not_interested"]
+    pending = [r for r in rels if r["stage"] != "not_interested" and followup_date(r)]
+    return [opened, closed, lost,
+            [r for r in opened if r["stage"] == "new_call_opened"],
+            [r for r in opened if r["stage"] == "discussion_ongoing"], closed + lost,
+            [r for r in pending if followup_date(r) == iso()],
+            [r for r in pending if followup_date(r) < iso()],
+            [r for r in opened if days_between(r["stageEnteredDate"]) >= 3]]
+
+
+def saved_selectbox(label, options, current, key, **kwargs):
+    """Keep widget identity stable while syncing changes from persisted data."""
+    current = current if current in options else options[0]
+    sync_key = "dd_saved_widget_" + key
+    if key not in st.session_state or st.session_state.get(sync_key) != current:
+        st.session_state[key] = current
+        st.session_state[sync_key] = current
+    return st.selectbox(label, options, key=key, **kwargs)
+
+
 def render_today():
-    hour = datetime.datetime.now().hour
-    greeting = "Good morning" if hour<12 else "Good afternoon" if hour<17 else "Good evening"
-    st.markdown("<h2 style='font-family:Fraunces,serif;margin-bottom:2px;'>{}</h2>".format(greeting), unsafe_allow_html=True)
-    st.markdown('<p class="dd-section-sub">Here\'s where AJ Financial\'s business stands today.</p>', unsafe_allow_html=True)
-
+    st.header("Business Dashboard")
+    if st.button("Refresh dashboard"):
+        persist_and_rerun(force_refresh=True)
     rels = st.session_state.relationships
-    active = [r for r in rels if r["stage"]!="not_interested"]
-    enriched = sorted([{"r":r,"p":compute_priority(r)} for r in active], key=lambda x:x["p"]["score"], reverse=True)
-    attention = [e for e in enriched if e["p"]["score"]>=30]
-    total_val = sum(r.get("opportunityValue") or 0 for r in rels)
-    overdue_tasks = [{"t":t,"rel":r} for r in rels for t in r["tasks"] if t["status"]!="Done" and t["dueDate"]<iso()]
-    proposals   = [r for r in rels if r.get("proposalStatus")=="Awaiting Decision"]
-    stale_count = len([r for r in active if days_between(r["stageEnteredDate"])>10])
-    reviews_due = [r for r in rels if r.get("reviewStatus")=="Overdue"]
-    doc_blockers= [r for r in rels if r["stage"]=="closed" and any(d["status"]=="Pending" for d in r["documents"])]
-
-    cols = st.columns(6, gap="small")
-    kpis = [
-        ("Need attention", len(attention)),
-        ("Potential opportunity", format_value(total_val) or "\u20b90"),
-        ("Overdue follow-ups", len(overdue_tasks)),
-        ("Proposals pending", len(proposals)),
-        ("Stale opportunities", stale_count),
-        ("Reviews overdue", len(reviews_due)),
-    ]
-    for col, (label, value) in zip(cols, kpis):
-        col.metric(label, value)
-
-    st.markdown("<hr>", unsafe_allow_html=True)
-    st.markdown("<h3 style='font-family:Fraunces,serif;'>Where should I focus today?</h3>", unsafe_allow_html=True)
-    st.markdown('<p class="dd-section-sub">Ranked by what actually needs a human decision \u2014 not just recency.</p>', unsafe_allow_html=True)
-
-    if not attention:
-        st.markdown(empty_state("Nothing urgent right now.", "Every relationship is on track."), unsafe_allow_html=True)
-    else:
-        left, right = st.columns(2, gap="medium")
-        for i, item in enumerate(attention[:8]):
-            col = left if i%2==0 else right
+    if st.session_state.get("dd_role") == "admin":
+        owners = sorted({r["owner"] for r in rels})
+        owner = st.selectbox("Employee", ["All employees"] + owners)
+        if owner != "All employees":
+            rels = [r for r in rels if r["owner"] == owner]
+    if st.checkbox("Filter by original entry date"):
+        dates = st.date_input("Entry date range", value=(datetime.date.today().replace(day=1), datetime.date.today()))
+        if len(dates) == 2:
+            rels = [r for r in rels if dates[0].isoformat() <= r.get("createdDate", "") <= dates[1].isoformat()]
+    groups = dashboard_groups(rels)
+    labels = ["Potential Opportunity", "Deals Converted", "Not Interested", "New Calls Opened", "Discussion Ongoing", "Conversion Rate", "Today's Follow-ups", "Overdue Follow-ups", "Stale Opportunities"]
+    for row in range(3):
+        for col, i in zip(st.columns(3), range(row*3, row*3+3)):
+            g = groups[i]
+            value = (format_value(sum(r.get("opportunityValue") or 0 for r in g)) or "₹0") if i < 3 else (f"{100*len(groups[1])/len(g):.1f}%" if g else "—") if i == 5 else len(g)
             with col:
-                st.markdown(priority_card(item["r"]), unsafe_allow_html=True)
-                if st.button("Open profile \u2197", key="today_open_{}".format(item["r"]["id"]), use_container_width=True):
-                    st.session_state.selected_profile = item["r"]["id"]
-                    persist_and_rerun()
-
-    st.markdown("<hr>", unsafe_allow_html=True)
-    col1, col2, col3 = st.columns(3, gap="medium")
-
-    with col1:
-        st.markdown('<h4 style="font-family:Fraunces,serif;color:{};margin-bottom:12px;">&#9203; Overdue follow-ups</h4>'.format(TEXT), unsafe_allow_html=True)
-        if not overdue_tasks:
-            st.markdown(empty_state("No overdue follow-ups."), unsafe_allow_html=True)
-        else:
-            for ot in overdue_tasks:
-                st.markdown(list_item(ot["t"]["text"], "{} &middot; {}".format(ot["rel"]["name"], ot["t"]["owner"])), unsafe_allow_html=True)
-
-    with col2:
-        st.markdown('<h4 style="font-family:Fraunces,serif;color:{};margin-bottom:12px;">&#128337; Reviews due</h4>'.format(TEXT), unsafe_allow_html=True)
-        if not reviews_due:
-            st.markdown(empty_state("No reviews overdue.", "Your active clients are current."), unsafe_allow_html=True)
-        else:
-            for r in reviews_due:
-                st.markdown(list_item(r["name"], "{} &middot; Owner: {}".format(r["type"], r["owner"])), unsafe_allow_html=True)
-
-    with col3:
-        st.markdown('<h4 style="font-family:Fraunces,serif;color:{};margin-bottom:12px;">&#128196; Documentation blockers</h4>'.format(TEXT), unsafe_allow_html=True)
-        if not doc_blockers:
-            st.markdown(empty_state("No pending documentation.", "Documentation is up to date."), unsafe_allow_html=True)
-        else:
-            for r in doc_blockers:
-                p = sum(1 for d in r["documents"] if d["status"]=="Pending")
-                st.markdown(list_item(r["name"], "{} doc{} pending".format(p,"s" if p>1 else "")), unsafe_allow_html=True)
+                st.metric(labels[i], value)
+                if i < 3: st.caption(f"{len(g)} relationships · recorded opportunity value")
+                if st.button("View " + labels[i], key=f"dashboard_kpi_{i}", use_container_width=True):
+                    st.session_state["dashboard_selection"] = i
+    i = st.session_state.get("dashboard_selection", 7)
+    st.subheader(labels[i])
+    if not groups[i]: st.info("No matching relationships.")
+    for r in groups[i]:
+        with st.container(border=True):
+            st.write(r["name"], "·", r["owner"], "·", STAGE_LABEL[r["stage"]])
+            st.caption(f"{format_value(r.get('opportunityValue')) or '₹0'} | Follow-up: {followup_date(r) or 'Not scheduled'} | Entered: {r.get('createdDate', '')}")
+            if st.button("Open profile", key="dash_profile_"+r["id"]):
+                st.session_state.selected_profile = r["id"]
+                st.rerun()
+    st.subheader("Upcoming follow-ups · next 7 days")
+    for r in sorted(rels, key=followup_date):
+        if r["stage"] != "not_interested" and iso() < followup_date(r) <= iso(7):
+            st.write(r["name"], "·", r["owner"], "·", followup_date(r))
+            if st.button("Open profile", key="upcoming_"+r["id"]):
+                st.session_state.selected_profile = r["id"]
+                st.rerun()
 
 
 def render_growth():
@@ -1089,10 +1113,10 @@ def render_growth():
     st.markdown('<p class="dd-section-sub">How AJ Financial is growing \u2014 and where it\'s getting stuck.</p>', unsafe_allow_html=True)
 
     rels   = st.session_state.relationships
-    active = [r for r in rels if r["stage"]!="not_interested"]
+    active = [r for r in rels if r["stage"] in OPEN_STAGES]
     total_val = sum(r.get("opportunityValue") or 0 for r in active)
     high_pri  = [r for r in active if compute_priority(r)["score"]>=55]
-    stale     = [r for r in active if days_between(r["stageEnteredDate"])>10]
+    stale     = [r for r in active if days_between(r["stageEnteredDate"])>=3]
     now       = datetime.date.today()
     new_month = [r for r in rels if datetime.datetime.strptime(r["createdDate"],"%Y-%m-%d").date().month==now.month]
     won       = [r for r in rels if r["stage"]=="closed"]
@@ -1131,7 +1155,7 @@ def render_growth():
 
     st.markdown("<hr>", unsafe_allow_html=True)
     col1, col2, col3 = st.columns(3, gap="medium")
-    stalled   = sorted([r for r in active if days_between(r["stageEnteredDate"])>10 and r["stage"]=="discussion_ongoing"],
+    stalled   = sorted([r for r in active if days_between(r["stageEnteredDate"])>=3 and r["stage"]=="discussion_ongoing"],
                        key=lambda r: days_between(r["stageEnteredDate"]), reverse=True)
     dormant   = [r for r in rels if r.get("isDormant") or r["stage"]=="not_interested"]
     expansion = [r for r in rels if r.get("isExpansionOpportunity")]
@@ -1205,8 +1229,10 @@ def render_pipeline():
                             ab=age_badge(days_between(r["stageEnteredDate"]))),
                         unsafe_allow_html=True)
 
+                    st.caption(f"Owner: {r['owner']} | Entered: {r.get('createdDate', 'Not recorded')}")
+                    st.caption("Follow-up: " + (followup_date(r) or "Not scheduled"))
                     stage_labels = [s["label"] for s in STAGES]
-                    new_lbl = st.selectbox("Stage", stage_labels, index=i,
+                    new_lbl = saved_selectbox("Stage", stage_labels, stage["label"],
                                            key="move_{}_{}".format(r["id"], i),
                                            label_visibility="collapsed")
                     if new_lbl != stage["label"]:
@@ -1217,7 +1243,7 @@ def render_pipeline():
 
                     if st.button("Details \u2197", key="det_{}_{}".format(r["id"],i), use_container_width=True):
                         st.session_state.selected_profile = r["id"]
-                        persist_and_rerun()
+                        st.rerun()
 
 
 def render_relationships():
@@ -1228,7 +1254,7 @@ def render_relationships():
     with btn_col:
         if st.button("+ Add relationship", type="primary", use_container_width=True):
             st.session_state.show_add = True
-            persist_and_rerun()
+            st.rerun()
 
     data = [{"Name":r["name"],"Type":r["type"],"Stage":STAGE_LABEL[r["stage"]],"Owner":r["owner"],
               "Value":format_value(r.get("opportunityValue")) or "\u2014",
@@ -1242,7 +1268,7 @@ def render_relationships():
                          selection_mode="single-row", on_select="rerun", key="rel_table")
     if event and event.selection and event.selection.rows:
         st.session_state.selected_profile = df.iloc[event.selection.rows[0]]["_id"]
-        persist_and_rerun()
+        st.rerun()
 
 
 def render_tasks():
@@ -1302,7 +1328,7 @@ def render_documents():
         received = sum(1 for d in r["documents"] if d["status"]=="Received")
         total    = len(r["documents"])
         pct      = int(received/total*100) if total else 0
-        pending  = [d["name"] for d in r["documents"] if d["status"]=="Pending"]
+        pending  = ["Risk Profiling" if d["name"] == "Risk Profile Form" else d["name"] for d in r["documents"] if d["status"]=="Pending"]
 
         with st.container(border=True):
             c1, c2 = st.columns([8, 2])
@@ -1317,6 +1343,12 @@ def render_documents():
                             '<div style="text-align:right;font-size:0.75rem;color:{s};">{rem} pending</div>'.format(
                                 c=clr, s=SUBTEXT, p=pct, rem=total-received), unsafe_allow_html=True)
             st.progress(pct/100)
+            opts = ["Not recorded", "Growth", "Balance", "Conservative"]
+            current = r.get("riskProfiling", "Not recorded")
+            risk = saved_selectbox("Risk Profiling", opts, current, key="docs_risk_"+r["id"])
+            if risk != current:
+                r["riskProfiling"] = risk
+                persist_and_rerun()
             if pending:
                 st.markdown('<div style="font-size:0.78rem;color:{s};margin-top:4px;">Pending: {n}</div>'.format(
                     s=SUBTEXT, n=", ".join(pending)), unsafe_allow_html=True)
@@ -1327,7 +1359,7 @@ def render_reports():
     st.markdown('<p class="dd-section-sub">A founder\'s view of the whole business, in one screen.</p>', unsafe_allow_html=True)
 
     rels   = st.session_state.relationships
-    active = [r for r in rels if r["stage"]!="not_interested"]
+    active = [r for r in rels if r["stage"] in OPEN_STAGES]
     by_src = {}
     for r in rels: by_src[r["leadSource"]] = by_src.get(r["leadSource"],0)+1
     fresh  = sum(1 for r in active if stage_age_status(days_between(r["stageEnteredDate"]))["tone"]=="fresh")
@@ -1375,7 +1407,7 @@ def render_add_form():
     st.markdown('<p class="dd-section-sub">Complete all required fields before adding the relationship.</p>', unsafe_allow_html=True)
     if st.button("\u2190 Cancel"):
         st.session_state.show_add = False
-        persist_and_rerun()
+        st.rerun()
 
     with st.container():
         name = st.text_input("Name *", placeholder="Full name / entity name")
@@ -1392,7 +1424,9 @@ def render_add_form():
         other_product = ""
         if "Others" in products_selected:
             other_product = st.text_input("Please specify the other product *", placeholder="Enter product / service")
-        fdate    = st.date_input("Next follow-up date *", value=datetime.date.today()+datetime.timedelta(days=3), min_value=datetime.date.today())
+        fdate = None
+        if stage in ("New Call Opened", "Discussion Ongoing") or (stage == "Closed (Onboarded)" and st.checkbox("Schedule follow-up")):
+            fdate = st.date_input("Next follow-up date", value=datetime.date.today()+datetime.timedelta(days=3), min_value=datetime.date.today())
         notes    = st.text_area("Notes *", placeholder="Add the key discussion points and relevant context")
         submitted = st.button("Add relationship", type="primary")
 
@@ -1412,7 +1446,7 @@ def render_add_form():
             missing.append("Please specify the other product")
         if not notes.strip(): missing.append("Notes")
         if val <= 0: missing.append("Estimated opportunity value")
-        if fdate < datetime.date.today(): missing.append("Next follow-up date")
+        if stage in ("New Call Opened", "Discussion Ongoing") and (fdate is None or fdate < datetime.date.today()): missing.append("Next follow-up date")
         if missing:
             st.error("Please complete all mandatory fields: {}.".format(", ".join(missing)))
         else:
@@ -1432,7 +1466,7 @@ def render_add_form():
                    "stage":stage_id,"stageEnteredDate":iso(),"lastActivity":iso(),"createdDate":iso(),
                    "opportunityValue":int(val),"opportunityType":"New Business","probability":None,
                    "phone":phone.strip(),"email":email.strip(),"location":"","address":address.strip(),
-                   "productsDiscussed":products,"nextFollowUpDate":fdate.isoformat(),
+                   "productsDiscussed":products,"nextFollowUpDate":fdate.isoformat() if fdate else None,
                    "proposalStatus":None,"reviewStatus":None,
                    "isReferralSource":False,"isExpansionOpportunity":False,"isDormant":False,
                    "referredBy":None,"linkedTo":[],"financial":{},"planning":{"planStatus":"Not Started"},
@@ -1498,10 +1532,10 @@ def render_relationship_delete(rel):
 def render_profile():
     rel = get_rel(st.session_state.selected_profile)
     if not rel:
-        st.session_state.selected_profile = None; persist_and_rerun()
+        st.session_state.selected_profile = None; st.rerun()
 
     if st.button("\u2190 Back to {}".format(st.session_state.active_view)):
-        st.session_state.selected_profile = None; persist_and_rerun()
+        st.session_state.selected_profile = None; st.rerun()
 
     p      = compute_priority(rel)
     health = compute_health(rel)
@@ -1550,7 +1584,24 @@ def render_profile():
 
         st.write("Address:", rel.get("address") or rel.get("location") or "Not recorded")
         st.write("Products discussed:", ", ".join(rel.get("productsDiscussed") or []))
-        st.write("Next follow-up:", rel.get("nextFollowUpDate") or "Not recorded")
+        with st.form("edit_opportunity_"+rel["id"]):
+            amount = st.number_input("Estimated opportunity value (₹)", min_value=0, value=int(rel.get("opportunityValue") or 0), step=100000)
+            if st.form_submit_button("Save opportunity value"):
+                rel["opportunityValue"] = amount
+                persist_and_rerun()
+        st.write("Next follow-up:", followup_date(rel) or "Not scheduled")
+        if rel["stage"] != "not_interested":
+            with st.form("edit_followup_"+rel["id"]):
+                old_date = followup_date(rel)
+                date = st.date_input("Reschedule / schedule follow-up", value=datetime.date.fromisoformat(old_date) if old_date else datetime.date.today())
+                if st.form_submit_button("Save follow-up date"):
+                    rel["nextFollowUpDate"] = date.isoformat()
+                    rel["timeline"].append({"date":iso(), "type":"Follow-up", "text":"Follow-up scheduled for " + date.isoformat()})
+                    persist_and_rerun()
+            if old_date and st.button("Complete follow-up", key="complete_followup_"+rel["id"]):
+                rel["nextFollowUpDate"] = None
+                rel["timeline"].append({"date":iso(), "type":"Follow-up", "text":"Follow-up completed (scheduled " + old_date + ")"})
+                persist_and_rerun()
 
         # Tasks
         st.markdown('<h4 style="font-family:Fraunces,serif;margin-top:20px;">Tasks</h4>', unsafe_allow_html=True)
@@ -1591,7 +1642,7 @@ def render_profile():
                         t=TEXT, s=SUBTEXT, n=tgt["name"], rel=lk["relation"], typ=tgt["type"]),
                     unsafe_allow_html=True)
                 if st.button("Open \u2197", key="open_linked_{}".format(tgt["id"])):
-                    st.session_state.selected_profile = tgt["id"]; persist_and_rerun()
+                    st.session_state.selected_profile = tgt["id"]; st.rerun()
 
     with c2:
         # Contact info
@@ -1601,14 +1652,20 @@ def render_profile():
                 st.markdown('<div style="font-size:0.88rem;color:{t};margin-bottom:8px;">{i} {v}</div>'.format(t=TEXT, i=icon, v=val), unsafe_allow_html=True)
 
         # Documents
+        risk_options = ["Not recorded", "Growth", "Balance", "Conservative"]
+        current_risk = rel.get("riskProfiling", "Not recorded")
+        risk = saved_selectbox("Risk Profiling", risk_options, current_risk, key="risk_"+rel["id"])
+        if risk != current_risk:
+            rel["riskProfiling"] = risk
+            persist_and_rerun()
         if rel["documents"]:
             st.markdown('<h4 style="font-family:Fraunces,serif;margin-top:20px;">Documents</h4>', unsafe_allow_html=True)
             doc_statuses = ["Required","Received","Pending","Needs Verification","Not Applicable","Expired / Renewal Required"]
             for i, d in enumerate(rel["documents"]):
                 clr = GREEN if d["status"]=="Received" else RED if d["status"]=="Pending" else SUBTEXT
-                st.markdown('<div style="font-size:0.8rem;font-weight:600;color:{t};margin-top:8px;">{n}</div>'.format(t=TEXT, n=d["name"]), unsafe_allow_html=True)
+                st.markdown('<div style="font-size:0.8rem;font-weight:600;color:{t};margin-top:8px;">{n}</div>'.format(t=TEXT, n="Risk Profiling" if d["name"] == "Risk Profile Form" else d["name"]), unsafe_allow_html=True)
                 idx = doc_statuses.index(d["status"]) if d["status"] in doc_statuses else 2
-                ns  = st.selectbox("Status", doc_statuses, index=idx, key="doc_{}_{}".format(rel["id"],i), label_visibility="collapsed")
+                ns  = saved_selectbox("Status", doc_statuses, doc_statuses[idx], key="doc_{}_{}".format(rel["id"],i), label_visibility="collapsed")
                 if ns != d["status"]:
                     d["status"] = ns; persist_and_rerun()
 
@@ -1635,8 +1692,7 @@ def main():
     if client is None:
         render_login()
         return
-    user = client.auth.get_user().user
-    if (user.app_metadata or {}).get("dealdesk_password_pending"):
+    if st.session_state.get("dd_password_pending"):
         render_change_password(client, required=True)
         return
     init_state(client)
@@ -1692,14 +1748,18 @@ def main():
     if st.session_state.selected_profile:
         render_profile(); return
 
-    chosen = st.sidebar.radio("Navigation", VIEWS,
-                              index=VIEWS.index(st.session_state.active_view),
+    if ("dd_navigation" not in st.session_state
+            or st.session_state.get("dd_navigation_synced") != st.session_state.active_view
+            or st.session_state.get("dd_navigation") not in VIEWS):
+        st.session_state["dd_navigation"] = st.session_state.active_view
+    chosen = st.sidebar.radio("Navigation", VIEWS, key="dd_navigation",
                               label_visibility="collapsed")
     st.session_state.active_view = chosen
+    st.session_state["dd_navigation_synced"] = chosen
 
     st.sidebar.markdown('<hr style="border-color:#1C1C23;margin:12px 0;">', unsafe_allow_html=True)
     if st.sidebar.button("+ Add relationship", type="primary", use_container_width=True):
-        st.session_state.show_add = True; persist_and_rerun()
+        st.session_state.show_add = True; st.rerun()
 
     dispatch = {"Today":render_today,"Growth":render_growth,"Pipeline":render_pipeline,
                 "Relationships":render_relationships,"Tasks":render_tasks,
